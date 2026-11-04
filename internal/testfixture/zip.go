@@ -52,6 +52,16 @@ func extractZIP(zipPath, root string, duplicates DuplicatePolicy) error {
 	}
 	defer reader.Close()
 
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return err
+	}
+
+	directory, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+
 	for _, file := range reader.File {
 		if !filepath.IsLocal(file.Name) {
 			return fmt.Errorf("unsafe path %q in %s", file.Name, zipPath)
@@ -62,7 +72,7 @@ func extractZIP(zipPath, root string, duplicates DuplicatePolicy) error {
 		}
 
 		name := filepath.Clean(file.Name)
-		if err := extractZIPFile(file, filepath.Join(root, name), flags); err != nil {
+		if err := extractZIPFile(file, directory, name, flags); err != nil {
 			return fmt.Errorf("extract %s from %s: %w", file.Name, zipPath, err)
 		}
 	}
@@ -70,8 +80,8 @@ func extractZIP(zipPath, root string, duplicates DuplicatePolicy) error {
 	return nil
 }
 
-func extractZIPFile(file *zip.File, outPath string, flags int) error {
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+func extractZIPFile(file *zip.File, directory *os.Root, name string, flags int) error {
+	if err := directory.MkdirAll(filepath.Dir(name), 0o755); err != nil {
 		return err
 	}
 
@@ -80,7 +90,7 @@ func extractZIPFile(file *zip.File, outPath string, flags int) error {
 		return err
 	}
 
-	out, err := os.OpenFile(outPath, flags, file.Mode()) //nolint:gosec // extractZIP rejects traversal and absolute names before joining the test-owned root.
+	out, err := directory.OpenFile(name, flags, file.Mode().Perm())
 	if err != nil {
 		return errors.Join(err, in.Close())
 	}
