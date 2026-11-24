@@ -243,14 +243,14 @@ func TestWrappedWSSEInputSizeBoundary(t *testing.T) {
 	const id = "тело"
 	const expected = `<soap:Envelope xmlns:soap="` + xmlnsSOAP + `" xmlns:wsu="` + xmlnsWSU +
 		`"><soap:Body wsu:Id="` + id + `"><a/></soap:Body></soap:Envelope>`
-	native := &fakeNative{signWSSEFunc: func(req ckalkan.SignWSSERequest) ([]byte, error) {
+	native := &fakeSDK{signWSSEFunc: func(req ckalkan.SignWSSERequest) ([]byte, error) {
 		if string(req.XML) != expected {
 			t.Fatalf("wrapped XML = %q, want %q", req.XML, expected)
 		}
 		return []byte("signed"), nil
 	}}
 	req := SignWSSERequest{XML: Bytes([]byte("<a/>")), BodyID: id, WrapSOAP: true}
-	client := &Client{library: native, config: runtimeConfig{maxInputSize: int64(len(expected))}}
+	client := &Client{session: newNativeBackend(native), config: runtimeConfig{maxInputSize: int64(len(expected))}}
 	if _, err := client.SignWSSE(t.Context(), req); err != nil {
 		t.Fatalf("exact limit: %v", err)
 	}

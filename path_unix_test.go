@@ -164,10 +164,10 @@ func TestSignZIPOutputThroughSymlinkParent(t *testing.T) {
 			if err := os.Symlink(target, link); err != nil {
 				t.Fatal(err)
 			}
-			native := &fakeNative{zipConSignFunc: func(req ckalkan.ZipConSignRequest) error {
+			native := &fakeSDK{zipConSignFunc: func(req ckalkan.ZipConSignRequest) error {
 				return os.WriteFile(req.OutDir+"/"+req.Name+".zip", []byte("signed"), 0o600)
 			}}
-			client := &Client{library: native, config: runtimeConfig{atomicZIPOutput: mode == "atomic"}}
+			client := &Client{session: newNativeBackend(native), config: runtimeConfig{atomicZIPOutput: mode == "atomic"}}
 			result, err := client.SignZIP(t.Context(), SignZIPRequest{
 				InputPath: t.TempDir(), OutputPath: link + "/../signed.ZIP",
 			})

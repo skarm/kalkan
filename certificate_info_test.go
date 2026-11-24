@@ -1468,7 +1468,7 @@ func TestCMSExtractionRejectsEmptyFile(t *testing.T) {
 	}
 
 	for _, limit := range []int64{0, 64} {
-		client := &Client{config: runtimeConfig{maxInputSize: limit}, library: &fakeNative{
+		client := &Client{config: runtimeConfig{maxInputSize: limit}, session: newNativeBackend(&fakeSDK{
 			getCertFromCMSFunc: func([]byte, int, ckalkan.Flag) ([]byte, error) {
 				t.Error("empty CMS reached GetCertFromCMS")
 				return nil, nil
@@ -1477,7 +1477,7 @@ func TestCMSExtractionRejectsEmptyFile(t *testing.T) {
 				t.Error("empty CMS reached GetTimeFromSig")
 				return time.Time{}, nil
 			},
-		}}
+		})}
 		if _, err := client.GetCertFromCMS(t.Context(), File(path)); !errors.Is(err, ErrInvalidInput) {
 			t.Errorf("GetCertFromCMS with limit %d = %v, want ErrInvalidInput", limit, err)
 		}
