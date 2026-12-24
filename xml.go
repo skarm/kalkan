@@ -364,6 +364,8 @@ func validateSingleXMLElement(payload []byte) error {
 	)
 
 	for {
+		start := decoder.InputOffset()
+
 		token, err := decoder.Token()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -375,6 +377,10 @@ func validateSingleXMLElement(payload []byte) error {
 
 		switch value := token.(type) {
 		case xml.StartElement:
+			if err := validateUniqueXMLAttributes(value); err != nil {
+				return err
+			}
+
 			if depth == 0 {
 				roots++
 				if roots > 1 {
@@ -390,14 +396,16 @@ func validateSingleXMLElement(payload []byte) error {
 
 			depth--
 		case xml.CharData:
-			if depth == 0 && len(bytes.TrimSpace(value)) > 0 {
+			if depth == 0 && len(bytes.Trim(payload[start:decoder.InputOffset()], xmlWhitespaceChars)) > 0 {
 				if roots == 0 {
 					return fmt.Errorf("%w: SOAP payload must be a single XML element", ErrInvalidInput)
 				}
 
 				return fmt.Errorf("%w: SOAP payload must not contain trailing text", ErrInvalidInput)
 			}
-		case xml.Comment, xml.ProcInst, xml.Directive:
+		case xml.ProcInst, xml.Directive:
+			return fmt.Errorf("%w: SOAP payload must not contain processing instructions or directives", ErrInvalidInput)
+		case xml.Comment:
 			if depth == 0 {
 				return fmt.Errorf("%w: SOAP payload must be a single XML element", ErrInvalidInput)
 			}
@@ -437,8 +445,10 @@ type soapBodyReferenceTransformState struct {
 }
 
 type xmlDocumentPreamble struct {
-	hasDirective         bool
-	hasNonWhitespaceText bool
+	hasDirective             bool
+	hasProcessingInstruction bool
+	misplacedDeclaration     bool
+	hasNonWhitespaceText     bool
 }
 
 // validateXMLVerificationStructure checks SOAP signature references before
@@ -459,7 +469,7 @@ func validateXMLVerificationStructure(document []byte, expectedID string) error 
 	document = bytes.TrimPrefix(document, []byte{0xef, 0xbb, 0xbf})
 	decoder := xml.NewDecoder(bytes.NewReader(document))
 
-	rootElement, preamble, err := scanXMLDocumentRoot(decoder)
+	rootElement, preamble, err := scanXMLDocumentRoot(decoder, document)
 	if err != nil {
 		// Preserve native verification semantics for non-SOAP XML with a
 		// non-UTF-8 encoding declaration. SOAP input must remain valid for the
@@ -490,6 +500,14 @@ func validateXMLVerificationStructure(document []byte, expectedID string) error 
 		return nil
 	}
 
+	if preamble.misplacedDeclaration {
+		return fmt.Errorf("%w: misplaced XML declaration", ErrInvalidInput)
+	}
+
+	if rootElement.Name.Space == xmlnsSOAP && preamble.hasProcessingInstruction {
+		return fmt.Errorf("%w: SOAP 1.1 forbids processing instructions", ErrInvalidInput)
+	}
+
 	if preamble.hasDirective {
 		return fmt.Errorf("%w: signed XML directives and DTDs are not allowed", ErrInvalidInput)
 	}
@@ -498,7 +516,7 @@ func validateXMLVerificationStructure(document []byte, expectedID string) error 
 		return fmt.Errorf("%w: signed XML must not contain text outside the document element", ErrInvalidInput)
 	}
 
-	state, err := collectSOAPVerificationState(decoder, rootElement, expectedID)
+	state, err := collectSOAPVerificationState(decoder, document, rootElement, expectedID)
 	if err != nil {
 		return err
 	}
@@ -523,10 +541,12 @@ func validateXMLVerificationRoot(root xml.Name, expectedID string) (bool, error)
 	return true, nil
 }
 
-func scanXMLDocumentRoot(decoder *xml.Decoder) (xml.StartElement, xmlDocumentPreamble, error) {
+func scanXMLDocumentRoot(decoder *xml.Decoder, document []byte) (xml.StartElement, xmlDocumentPreamble, error) {
 	var preamble xmlDocumentPreamble
 
 	for {
+		start := decoder.InputOffset()
+
 		token, err := decoder.Token()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -540,7 +560,14 @@ func scanXMLDocumentRoot(decoder *xml.Decoder) (xml.StartElement, xmlDocumentPre
 		case xml.StartElement:
 			return tok, preamble, nil
 		case xml.CharData:
-			preamble.hasNonWhitespaceText = preamble.hasNonWhitespaceText || len(bytes.TrimSpace(tok)) != 0
+			preamble.hasNonWhitespaceText = preamble.hasNonWhitespaceText || len(bytes.Trim(document[start:decoder.InputOffset()], xmlWhitespaceChars)) != 0
+		case xml.ProcInst:
+			// encoding/xml also reports the leading XML declaration as a PI.
+			if strings.EqualFold(tok.Target, "xml") {
+				preamble.misplacedDeclaration = start != 0 || tok.Target != "xml"
+			} else {
+				preamble.hasProcessingInstruction = true
+			}
 		case xml.Directive:
 			preamble.hasDirective = true
 		}
@@ -595,7 +622,7 @@ func xmlDocumentRoot(document []byte) (xml.Name, error) {
 		return input, nil
 	}
 
-	start, _, err := scanXMLDocumentRoot(decoder)
+	start, _, err := scanXMLDocumentRoot(decoder, document)
 	if err != nil {
 		return xml.Name{}, err
 	}
@@ -603,7 +630,7 @@ func xmlDocumentRoot(document []byte) (xml.Name, error) {
 	return start.Name, nil
 }
 
-func collectSOAPVerificationState(decoder *xml.Decoder, root xml.StartElement, expectedID string) (soapVerificationState, error) {
+func collectSOAPVerificationState(decoder *xml.Decoder, document []byte, root xml.StartElement, expectedID string) (soapVerificationState, error) {
 	var (
 		state          soapVerificationState
 		transformState = soapBodyReferenceTransformState{
@@ -621,6 +648,8 @@ func collectSOAPVerificationState(decoder *xml.Decoder, root xml.StartElement, e
 	stack = append(stack, root.Name)
 
 	for {
+		start := decoder.InputOffset()
+
 		token, err := decoder.Token()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -650,8 +679,12 @@ func collectSOAPVerificationState(decoder *xml.Decoder, root xml.StartElement, e
 				return soapVerificationState{}, err
 			}
 
-			if len(stack) == 0 && len(bytes.TrimSpace(tok)) != 0 {
+			if len(stack) == 0 && len(bytes.Trim(document[start:decoder.InputOffset()], xmlWhitespaceChars)) != 0 {
 				return soapVerificationState{}, fmt.Errorf("%w: signed XML must not contain text outside the document element", ErrInvalidInput)
+			}
+		case xml.ProcInst:
+			if root.Name.Space == xmlnsSOAP || strings.EqualFold(tok.Target, "xml") {
+				return soapVerificationState{}, fmt.Errorf("%w: unexpected processing instruction in SOAP message", ErrInvalidInput)
 			}
 		case xml.Directive:
 			return soapVerificationState{}, fmt.Errorf("%w: signed XML directives and DTDs are not allowed", ErrInvalidInput)
@@ -802,7 +835,7 @@ func (state *soapBodyReferenceTransformState) observeEnd(depth int) error {
 }
 
 func (state *soapBodyReferenceTransformState) observeCharData(data xml.CharData) error {
-	if state.transformsDepth < 0 || len(bytes.TrimSpace(data)) == 0 {
+	if state.transformsDepth < 0 || len(bytes.Trim(data, xmlWhitespaceChars)) == 0 {
 		return nil
 	}
 
@@ -1016,7 +1049,7 @@ func validateUniqueXMLAttributes(start xml.StartElement) error {
 		for index, attr := range start.Attr {
 			for previous := range index {
 				if attr.Name == start.Attr[previous].Name {
-					return fmt.Errorf("%w: signed XML element %q contains duplicate attribute %q", ErrInvalidInput, start.Name.Local, attr.Name.Local)
+					return fmt.Errorf("%w: XML element %q contains duplicate attribute %q", ErrInvalidInput, start.Name.Local, attr.Name.Local)
 				}
 			}
 		}
@@ -1027,7 +1060,7 @@ func validateUniqueXMLAttributes(start xml.StartElement) error {
 	seen := make(map[xml.Name]struct{}, len(start.Attr))
 	for _, attr := range start.Attr {
 		if _, ok := seen[attr.Name]; ok {
-			return fmt.Errorf("%w: signed XML element %q contains duplicate attribute %q", ErrInvalidInput, start.Name.Local, attr.Name.Local)
+			return fmt.Errorf("%w: XML element %q contains duplicate attribute %q", ErrInvalidInput, start.Name.Local, attr.Name.Local)
 		}
 
 		seen[attr.Name] = struct{}{}

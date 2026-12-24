@@ -199,6 +199,11 @@ func TestSignWSSERejectsInvalidWrappedPayload(t *testing.T) {
 		payload string
 		want    string
 	}{
+		{"nested PI", "body", "<x><?process data?></x>", "processing instruction"},
+		{"nested directive", "body", "<x><!DOCTYPE x></x>", "directive"},
+		{"duplicate attribute", "body", `<x a="1" a="2"/>`, "duplicate attribute"},
+		{"duplicate expanded name", "body", `<x xmlns:p="urn:a" xmlns:q="urn:a"><y p:a="1" q:a="2"/></x>`, "duplicate attribute"},
+		{"non XML space", "body", "<x/>\u00a0", "trailing text"},
 		{
 			name:    "two root elements",
 			bodyID:  "body-id",

@@ -98,10 +98,6 @@ func (p EndpointPolicy) validateEndpoint(field string, purpose endpointPurpose, 
 		return fmt.Errorf("%w: %s must not contain user information", ErrInvalidInput, field)
 	}
 
-	if endpoint.Fragment != "" {
-		return fmt.Errorf("%w: %s must not contain a fragment", ErrInvalidInput, field)
-	}
-
 	if p.RequireHTTPS && endpoint.Scheme != "https" {
 		return fmt.Errorf("%w: %s must use https under the endpoint policy", ErrInvalidInput, field)
 	}

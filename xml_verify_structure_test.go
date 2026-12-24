@@ -18,6 +18,16 @@ func TestVerifyXMLSOAPBinding(t *testing.T) {
 		bodyID   string
 		want     string
 	}{
+		{"character reference outside root", "&#32;" + validSignedSOAP("#TheBody", ""), "TheBody", "outside"},
+		{"CDATA after root", validSignedSOAP("#TheBody", "") + "<![CDATA[ ]]>", "TheBody", "outside"},
+		{"late XML declaration", " " + `<?xml version="1.0"?>` + validSignedSOAP("#TheBody", ""), "TheBody", "misplaced"},
+		{"SOAP 1.2 PI", strings.ReplaceAll(validSignedSOAP("#TheBody", "<?process data?>"), xmlnsSOAP, xmlnsSOAP12), "TheBody", ""},
+		{"SOAP XML declaration", `<?xml version="1.0"?>` + validSignedSOAP("#TheBody", ""), "TheBody", ""},
+		{"SOAP PI before root", "<?process data?>" + validSignedSOAP("#TheBody", ""), "TheBody", "processing instruction"},
+		{"SOAP PI in header", validSignedSOAP("#TheBody", "<?process data?>"), "TheBody", "processing instruction"},
+		{"generic PI", "<?process data?><x/>", "", ""},
+		{"non XML space before root", "\u00a0" + validSignedSOAP("#TheBody", ""), "TheBody", "outside"},
+		{"non XML space after root", validSignedSOAP("#TheBody", "") + "\u2003", "TheBody", "outside"},
 		{"valid body reference", validSignedSOAP("#TheBody", ""), "TheBody", ""},
 		{"different reference", validSignedSOAP("#Other", ""), "TheBody", `exactly one direct ds:Reference URI="#TheBody"`},
 		{"reference outside SignedInfo", strings.Replace(validSignedSOAP("#Other", ""), "</soap:Header>", `<ds:Reference URI="#TheBody"/></soap:Header>`, 1), "TheBody", "exactly one direct ds:Reference"},
@@ -147,6 +157,11 @@ func TestVerifyXMLSOAPBodyTransformPolicy(t *testing.T) {
 		document string
 		want     string
 	}{
+		{
+			name:     "non XML space inside Transform",
+			document: signedSOAPWithBodyReferenceContent(`<ds:Transforms><ds:Transform Algorithm="` + exclusiveCanonicalization + `">&#160;</ds:Transform></ds:Transforms>`),
+			want:     "ds:Transform must not contain text content",
+		},
 		{
 			name:     "body Reference without Transforms",
 			document: validSignedSOAP("#TheBody", ""),

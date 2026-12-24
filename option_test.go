@@ -322,6 +322,8 @@ func TestOpenRejectsInvalidURLs(t *testing.T) {
 		{name: "TSA internal space", option: WithTSAURL("http://tsa.example/bad path"), want: "whitespace"},
 		{name: "OCSP tab", option: WithOCSPURL("http://ocsp.example/\tbad"), want: "whitespace"},
 		{name: "TSA unsupported scheme", option: WithTSAURL("ftp://tsa.example/path"), want: "http or https"},
+		{name: "TSA truncated escape", option: WithTSAURL("https://tsa.example/path?p=%2"), want: "invalid percent-encoding"},
+		{name: "OCSP nonhex escape", option: WithOCSPURL("https://ocsp.example/?a=%20&b=%FG"), want: "invalid percent-encoding"},
 		{name: "OCSP missing scheme", option: WithOCSPURL("ocsp.example/path"), want: "http or https"},
 		{name: "TSA missing host", option: WithTSAURL("https:/tsa.example/path"), want: "host"},
 		{name: "TSA port without host", option: WithTSAURL("http://:80/path"), want: "host"},

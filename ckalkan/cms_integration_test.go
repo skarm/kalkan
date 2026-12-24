@@ -473,6 +473,7 @@ func TestLiveTimestampVerification(t *testing.T) {
 	}
 	// The current test TSA uses the RSA test hierarchy, independently of the
 	// signing key's algorithm. Download its public chain only in this live test.
+	caDir := t.TempDir()
 	for _, ca := range []struct {
 		name string
 		role ckalkan.CertType
@@ -494,8 +495,12 @@ func TestLiveTimestampVerification(t *testing.T) {
 		if response.StatusCode != http.StatusOK || readErr != nil || closeErr != nil {
 			t.Fatalf("download TSA CA: status=%d read=%v close=%v", response.StatusCode, readErr, closeErr)
 		}
-		path := filepath.Join(t.TempDir(), ca.name+".cer")
+		path := filepath.Join(caDir, ca.name+".cer")
 		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: data})
+		if err := os.WriteFile(filepath.Join(caDir, ca.name+".pem"), certPEM, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := client.X509LoadCertificateFromFile(path, ca.role); err != nil {
@@ -556,7 +561,8 @@ func TestLiveTimestampVerification(t *testing.T) {
 			if operation == "attached" {
 				verifyOpenSSLCMS(t, signed, payload, false, true)
 			}
-			token := cmsTimestampToken(t, signed)
+			token, signature := cmsTimestampAndSignature(t, signed)
+			verifyOpenSSLTimestamp(t, token, signature, filepath.Join(caDir, "root_rsa_test.pem"), filepath.Join(caDir, "nca_rsa_test.pem"))
 			changedToken := tamperEmptyCMSSignature(t, token)
 			request.Signature = bytes.Replace(signed, token, changedToken, 1)
 			if bytes.Equal(request.Signature, signed) {

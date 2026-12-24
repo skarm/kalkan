@@ -30,6 +30,7 @@ func TestEndpointPolicyComparesNumericPorts(t *testing.T) {
 		url   string
 	}{
 		{name: "default HTTPS", url: "https://trusted.example:0443/ocsp"},
+		{name: "preserve escaped delimiters and query", url: "https://trusted.example/%23?p=%23+%25;a=/??&p=%2f"},
 		{name: "default HTTP", url: "http://trusted.example:00080/ocsp"},
 		{name: "allowlist leading zeros", ports: []string{"08443"}, url: "https://trusted.example:8443/ocsp"},
 		{name: "endpoint leading zeros", ports: []string{"8443"}, url: "https://trusted.example:08443/ocsp"},
@@ -64,6 +65,7 @@ func TestEndpointPolicyRejectsUnsafeEndpointShapes(t *testing.T) {
 		{name: "unlisted host", value: "https://internal.example/path", want: "not in the endpoint allowlist"},
 		{name: "userinfo", value: "https://user:pass@trusted.example/path", want: "must not contain user information"},
 		{name: "fragment", value: "https://trusted.example/path#fragment", want: "must not contain a fragment"},
+		{name: "empty fragment", value: "https://trusted.example/path?a=b#", want: "must not contain a fragment"},
 		{name: "unlisted port", value: "https://trusted.example:8443/path", want: "port"},
 		{name: "IP literal", value: "https://127.0.0.1/path", want: "IP address destinations are not allowed"},
 	}

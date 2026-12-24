@@ -80,7 +80,7 @@ func CheckSignature(signer *x509.Certificate, algorithm pkix.AlgorithmIdentifier
 	}
 
 	if algorithm.Algorithm.Equal(oidSignatureKazakhGost2015Digest256) || algorithm.Algorithm.Equal(oidSignatureKazakhGost2015Digest512) {
-		if !validGostSignatureParameters(algorithm.Parameters) {
+		if !absentOrNull(algorithm.Parameters) {
 			return errors.New("certsig: malformed GOST signature parameters")
 		}
 
@@ -90,6 +90,19 @@ func CheckSignature(signer *x509.Certificate, algorithm pkix.AlgorithmIdentifier
 	known := x509Algorithm(algorithm.Algorithm)
 	if known == x509.UnknownSignatureAlgorithm {
 		return x509.ErrUnsupportedAlgorithm
+	}
+
+	// RFC 4055 section 5 allows receivers to handle omitted RSA NULLs.
+	// ECDSA and Ed25519 omit parameters (RFCs 3279, 5758 and 8410).
+	switch known {
+	case x509.SHA1WithRSA, x509.SHA256WithRSA, x509.SHA384WithRSA, x509.SHA512WithRSA:
+		if !absentOrNull(algorithm.Parameters) {
+			return errors.New("certsig: malformed RSA signature parameters")
+		}
+	default:
+		if !absentParameters(algorithm.Parameters) {
+			return errors.New("certsig: unexpected signature parameters")
+		}
 	}
 
 	return signer.CheckSignature(known, signed, signature)
@@ -103,12 +116,12 @@ func matchesASN1Encoding(encoded []byte, value any) bool {
 	return err == nil && bytes.Equal(encoded, canonical)
 }
 
-func validGostSignatureParameters(parameters asn1.RawValue) bool {
-	if parameters.Class == 0 && parameters.Tag == 0 && !parameters.IsCompound && len(parameters.Bytes) == 0 && len(parameters.FullBytes) == 0 {
-		return true
-	}
+func absentParameters(parameters asn1.RawValue) bool {
+	return parameters.Class == 0 && parameters.Tag == 0 && !parameters.IsCompound && len(parameters.Bytes) == 0 && len(parameters.FullBytes) == 0
+}
 
-	return matchesASN1Encoding(asn1.NullBytes, parameters)
+func absentOrNull(parameters asn1.RawValue) bool {
+	return absentParameters(parameters) || matchesASN1Encoding(asn1.NullBytes, parameters)
 }
 
 // gostCertificateAlgorithmsMatch reports whether tbs and outer specify the same

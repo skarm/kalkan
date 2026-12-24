@@ -18,6 +18,13 @@ func parseCertificatePEM(data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: certificate contains invalid PEM", ErrInvalidInput)
 	}
 
+	// RFC 7468 sections 2 and 3 allow bare CR. Normalize before checking
+	// block boundaries so a malformed first block cannot be skipped.
+	if bytes.IndexByte(data, '\r') >= 0 {
+		data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+		data = bytes.ReplaceAll(data, []byte("\r"), []byte("\n"))
+	}
+
 	first := data
 	if next := bytes.Index(data, []byte("\n-----BEGIN ")); next >= 0 {
 		first = data[:next]

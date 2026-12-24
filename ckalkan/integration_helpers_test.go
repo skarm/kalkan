@@ -219,7 +219,7 @@ func verifyOpenSSLCMS(t *testing.T, cms, payload []byte, detached, valid bool) {
 	}
 }
 
-func cmsTimestampToken(t *testing.T, cms []byte) []byte {
+func cmsTimestampAndSignature(t *testing.T, cms []byte) (token, signature []byte) {
 	t.Helper()
 	var envelope struct {
 		OID     asn1.ObjectIdentifier
@@ -261,10 +261,31 @@ func cmsTimestampToken(t *testing.T, cms []byte) []byte {
 			t.Fatal(err)
 		}
 		if attribute.OID.Equal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 2, 14}) && len(attribute.Values) == 1 {
-			return attribute.Values[0].FullBytes
+			return attribute.Values[0].FullBytes, signer.Signature
 		}
 		remaining = rest
 	}
 	t.Fatal("CMS has no signatureTimeStampToken unsigned attribute")
-	return nil
+	return nil, nil
+}
+
+// RFC 3161 Appendix A binds the timestamp to the SignerInfo signature octets.
+func verifyOpenSSLTimestamp(t *testing.T, token, signature []byte, root, intermediate string) {
+	t.Helper()
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "timestamp.der")
+	signaturePath := filepath.Join(dir, "signature.bin")
+	if err := os.WriteFile(tokenPath, token, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(signaturePath, signature, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, requireOpenSSL(t), "ts", "-verify", "-token_in",
+		"-in", tokenPath, "-data", signaturePath, "-CAfile", root, "-untrusted", intermediate).CombinedOutput()
+	if err != nil {
+		t.Fatalf("OpenSSL timestamp verification: %v\n%s", err, output)
+	}
 }

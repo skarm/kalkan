@@ -619,7 +619,8 @@ func kalkanOCSPExtensionsStructure(fields []asn1.RawValue, tag int) bool {
 		return false
 	}
 
-	extensions, ok := kalkanOCSPSequence(sequence.FullBytes, 0, -1)
+	// RFC 5280 section 4.1: Extensions is optional but has SIZE (1..MAX).
+	extensions, ok := kalkanOCSPSequence(sequence.FullBytes, 1, -1)
 	if !ok {
 		return false
 	}

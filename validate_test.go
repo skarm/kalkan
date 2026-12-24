@@ -185,6 +185,7 @@ func TestValidateCertificateRejectsInvalidOCSPURL(t *testing.T) {
 		{name: "unsupported scheme", revocationSource: "ftp://ocsp.example.test", want: "http or https"},
 		{name: "internal whitespace", revocationSource: "http://ocsp.example.test/bad path", want: "whitespace"},
 		{name: "malformed URL", revocationSource: "http://[::1", want: "invalid"},
+		{name: "incomplete query escape", revocationSource: "https://ocsp.example.test/?a=%", want: "invalid percent-encoding"},
 		{name: "missing host", revocationSource: "http:///ocsp", want: "host is empty"},
 		{name: "port without host", revocationSource: "http://:80/ocsp", want: "host is empty"},
 		{name: "port overflow", revocationSource: "https://ocsp.example.test:65536/ocsp", want: "port"},
@@ -618,6 +619,7 @@ func TestValidateCertificateNormalizesExplicitEncodingsToPEM(t *testing.T) {
 		source Source
 	}{
 		{"DER", DER(der)},
+		{"PEM CR", PEM(bytes.ReplaceAll(encoded, []byte("\n"), []byte("\r")))},
 		{"PEM", PEM(encoded)},
 		{"base64", Base64([]byte(base64.StdEncoding.EncodeToString(der)))},
 	} {
@@ -636,6 +638,21 @@ func TestValidateCertificateNormalizesExplicitEncodingsToPEM(t *testing.T) {
 				t.Fatalf("ValidateCertificate = %#v, %v, calls=%d", result, err, calls)
 			}
 		})
+	}
+}
+
+func TestPEMLineBoundaries(t *testing.T) {
+	const block = "-----BEGIN CERTIFICATE-----\rAQID\r-----END CERTIFICATE-----\r"
+	for _, input := range []string{block, strings.ReplaceAll(block, "\r", "\r\n"), strings.Replace(block, "\r", "\n", 1)} {
+		data := []byte(input)
+		if got, err := parseCertificatePEM(data); err != nil || !bytes.Equal(got, []byte{1, 2, 3}) || string(data) != input {
+			t.Fatalf("decoded %x, err %v, input unchanged %v", got, err, string(data) == input)
+		}
+	}
+	for _, input := range []string{block + block, "-----BEGIN CERTIFICATE-----\r!\r" + block} {
+		if _, err := parseCertificatePEM([]byte(input)); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("expected invalid first block or multiple blocks, got %v", err)
+		}
 	}
 }
 

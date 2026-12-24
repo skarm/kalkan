@@ -229,6 +229,8 @@ Timestamp extraction does not authenticate the CMS or TSA signature. The Linux S
 - this transform may include one `InclusiveNamespaces` parameter with a `PrefixList` attribute; an empty list is allowed
 - no duplicate matching `Id`, `ID`, or `id` attributes in any namespace; namespace declarations are excluded
 
+With `WrapSOAP`, `SignWSSE` builds a SOAP 1.1 envelope from a single element. It rejects duplicate attributes, directives and processing instructions. `VerifyXML` also rejects processing instructions in SOAP 1.1. A leading XML declaration on a complete document is allowed.
+
 XML operations accept `kalkan.Bytes`; file and pre-encoded sources are rejected.
 
 `GetCertFromXML` returns one embedded certificate per signature in document order; it does not verify signatures or establish certificate trust. To avoid the SDK's ambiguous lookup by position or `Signature Id`, extraction uses a copy with unqualified `ds:Signature` `Id` attributes removed. The caller's XML is unchanged, and this copy is never used by `VerifyXML`.
@@ -253,9 +255,9 @@ Go OCSP checks the supplied certificate, not revocation of every chain member. R
 
 Signature verification resides in `internal/certsig`: standard-library algorithms and Kazakhstan GOST 2015 (256-bit and 512-bit, each with its matching Streebog hash and Kazakhstan paramSetA OID). Public keys must have canonical coordinates and belong to the curve's prime-order subgroup; the 256-bit curve has cofactor 4. GOST signature parameters must be absent or NULL, and keys and signatures must use whole-byte BIT STRINGs. Unexpected ASN.1 fields in GOST public-key and certificate envelopes and OCSP response structures are rejected. Unsupported algorithms, including OCSP RSASSA-PSS and legacy Kazakhstan GOST 2004, are rejected. There are no external Go modules, including for tests. The bundled subset comes from the official [GoGOST](http://www.gogost.stargrave.org/) release and is **GPL-3.0**: [provenance](internal/certsig/internal/gogost/README.md), [license](internal/certsig/internal/gogost/LICENSE.md). The root project's MIT license does not replace those terms.
 
-Certificate input supports DER, PEM, and base64; `kalkan.File` is rejected. PEM input must contain exactly one `CERTIFICATE` block. Explicit DER, PEM, and base64 inputs are normalized to PEM for the native validator; raw and auto sources retain their bytes and must already use an encoding the SDK accepts. `RevocationSource` is a CRL path in CRL mode and an OCSP URL override in OCSP mode.
+Certificate input supports DER, PEM, and base64; `kalkan.File` is rejected. PEM input must contain exactly one `CERTIFICATE` block. The Go PEM parser accepts LF, CRLF and CR line endings. Explicit DER, PEM, and base64 inputs are normalized to PEM for the native validator; raw and auto sources retain their bytes and must already use an encoding the SDK accepts. `RevocationSource` is a CRL path in CRL mode and an OCSP URL override in OCSP mode.
 
-`WithOCSPURL` and `WithTSAURL` override the package defaults. URL validation checks syntax but does not restrict the destination.
+`WithOCSPURL` and `WithTSAURL` override the package defaults. URL validation checks syntax but does not restrict the destination. Query percent escapes must contain two hexadecimal digits. Validation preserves the original query. With an endpoint policy, even an empty fragment (a trailing `#`) is rejected.
 
 `WithEndpointPolicy(EndpointPolicy{AllowedHosts: []string{"tsa.example", "ocsp.example"}, RequireHTTPS: true})` optionally restricts both configured endpoints and per-request OCSP URLs. Set `WithTSAURL` and `WithOCSPURL` to addresses accepted by the policy. Hosts match exactly, ignoring case and a trailing DNS dot; `AllowedPorts` limits ports (empty means scheme-default ports), and IP literals require both `AllowIPAddresses` and an allowlist entry. Rejections return `ErrInvalidInput`. Optional Go OCSP rejects redirects; native TSA and OCSP perform their own DNS resolution and redirects. The policy does not replace network egress controls or prevent DNS rebinding.
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
@@ -288,6 +289,25 @@ func TestCheckSignatureDelegatesKnownAlgorithms(t *testing.T) {
 	if err := certsig.CheckSignature(rsaSigner, rsaWithSHA256, data, rsaSignature); err != nil {
 		t.Fatalf("CheckSignature() of an RSA signature error = %v", err)
 	}
+
+	t.Run("ECDSA parameters must be absent", func(t *testing.T) {
+		algorithm := ecdsaWithSHA256
+		algorithm.Parameters = asn1.NullRawValue
+		if err := certsig.CheckSignature(ecdsaSigner, algorithm, data, ecdsaSignature); err == nil {
+			t.Fatal("accepted ECDSA with NULL parameters")
+		}
+	})
+	t.Run("RSA parameters", func(t *testing.T) {
+		algorithm := rsaWithSHA256
+		algorithm.Parameters = asn1.RawValue{}
+		if err := certsig.CheckSignature(rsaSigner, algorithm, data, rsaSignature); err != nil {
+			t.Fatalf("omitted RSA parameters: %v", err)
+		}
+		algorithm.Parameters = asn1.RawValue{Tag: asn1.TagInteger, Bytes: []byte{1}}
+		if err := certsig.CheckSignature(rsaSigner, algorithm, data, rsaSignature); err == nil {
+			t.Fatal("accepted RSA with INTEGER parameters")
+		}
+	})
 
 	if err := certsig.CheckSignature(ecdsaSigner, ecdsaWithSHA256, flipLastBit(data), ecdsaSignature); err == nil {
 		t.Fatal("CheckSignature() accepted an ECDSA signature over other data")
@@ -1353,4 +1373,20 @@ func FuzzCheckGostCertificate(f *testing.F) {
 			t.Fatal("certificate verification mutated its input")
 		}
 	})
+}
+
+// TestEd25519Parameters uses RFC 8032 section 7.1, test 1 (empty message).
+func TestEd25519Parameters(t *testing.T) {
+	key := decodeHexFixture(t, "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+	signature := decodeHexFixture(t, "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"+
+		"5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+	signer := &x509.Certificate{PublicKey: ed25519.PublicKey(key), PublicKeyAlgorithm: x509.Ed25519}
+	algorithm := pkix.AlgorithmIdentifier{Algorithm: asn1.ObjectIdentifier{1, 3, 101, 112}}
+	if err := certsig.CheckSignature(signer, algorithm, nil, signature); err != nil {
+		t.Fatal(err)
+	}
+	algorithm.Parameters = asn1.NullRawValue
+	if err := certsig.CheckSignature(signer, algorithm, nil, signature); err == nil {
+		t.Fatal("accepted Ed25519 with NULL parameters")
+	}
 }

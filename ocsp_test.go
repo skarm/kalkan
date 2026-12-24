@@ -633,6 +633,18 @@ func TestOCSPRejectsUnexpectedASN1Fields(t *testing.T) {
 	if _, revoked, err := kalkanOCSPStatus(ocspTestSignRawResponse(t, basic, pki.caKey), pki.certID(t), pki.ca, now); err != nil || revoked {
 		t.Fatalf("valid signed structure control: revoked=%t, error=%v", revoked, err)
 	}
+	for name, path := range map[string][]int{"response": {3, 0}, "single": {2, 0, 4, 0}} {
+		t.Run("empty "+name+" extensions", func(t *testing.T) {
+			altered := basic
+			altered.TBSResponseData.Raw = ocspTestASN1Change(t, basic.TBSResponseData.Raw, path, func(value asn1.RawValue) asn1.RawValue {
+				value.Bytes = nil
+				return value
+			})
+			if _, _, err := kalkanOCSPStatus(ocspTestSignRawResponse(t, altered, pki.caKey), pki.certID(t), pki.ca, now); err == nil {
+				t.Fatal("accepted present but empty Extensions")
+			}
+		})
+	}
 	for _, test := range []struct {
 		name string
 		path []int

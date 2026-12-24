@@ -65,7 +65,20 @@ func normalizeNativeHTTPURLWithPolicy(field, value string, purpose endpointPurpo
 		}
 	}
 
+	// url.Parse leaves RawQuery opaque. Validate RFC 3986 percent escapes
+	// without rewriting '+', delimiters, repeated fields or escape casing.
+	if strings.Contains(parsedURL.RawQuery, "%") {
+		if _, err := url.QueryUnescape(parsedURL.RawQuery); err != nil {
+			return "", fmt.Errorf("%w: %s query contains invalid percent-encoding", ErrInvalidInput, field)
+		}
+	}
+
 	if policy != nil {
+		// URL.Fragment cannot distinguish an empty fragment from no fragment.
+		if strings.Contains(trimmedURL, "#") {
+			return "", fmt.Errorf("%w: %s must not contain a fragment", ErrInvalidInput, field)
+		}
+
 		if err := policy.validateEndpoint(field, purpose, parsedURL); err != nil {
 			return "", err
 		}

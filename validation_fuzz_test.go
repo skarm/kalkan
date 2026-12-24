@@ -18,6 +18,8 @@ func FuzzNormalizeNativeHTTPURL(f *testing.F) {
 		"ftp://example.test",
 		"http://user@example.test",
 		"http://example.test/path#fragment",
+		"https://example.test/?p=%",
+		"https://example.test/?p=%23+%25;a=/??&p=%2f",
 		"http://example.test/bad path",
 		"http://example.test\x00/ocsp",
 		"http://:80/ocsp",
@@ -45,6 +47,9 @@ func FuzzNormalizeNativeHTTPURL(f *testing.F) {
 		}
 		if parsed.Hostname() == "" {
 			t.Fatalf("accepted URL violates endpoint invariants: %q", normalized)
+		}
+		if normalized != strings.TrimSpace(value) {
+			t.Fatalf("normalization changed URL content: %q became %q", value, normalized)
 		}
 		if port := parsed.Port(); port != "" {
 			if _, err := strconv.ParseUint(port, 10, 16); err != nil {
