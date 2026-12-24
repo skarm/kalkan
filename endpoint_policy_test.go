@@ -193,6 +193,8 @@ func TestEndpointPolicyRejectsInvalidConfigurationBeforeNative(t *testing.T) {
 		{name: "URL as host", policy: EndpointPolicy{AllowedHosts: []string{"https://example.com"}}, want: "must not include URL syntax"},
 		{name: "IP not enabled", policy: EndpointPolicy{AllowedHosts: []string{"127.0.0.1"}}, want: "AllowIPAddresses is false"},
 		{name: "IPv6 not enabled", policy: EndpointPolicy{AllowedHosts: []string{"2001:db8::1"}}, want: "AllowIPAddresses is false"},
+		{name: "IPv6 zone", policy: EndpointPolicy{AllowedHosts: []string{"tsp.pki.gov.kz", "ocsp.pki.gov.kz", "fe80::1%eth0"}, AllowIPAddresses: true}, want: "IPv6 zone identifiers are not allowed"},
+		{name: "port in host", policy: EndpointPolicy{AllowedHosts: []string{"tsp.pki.gov.kz", "ocsp.pki.gov.kz", "example.com:443"}}, want: "must not include URL syntax"},
 		{name: "bracketed IPv6 host", policy: EndpointPolicy{AllowedHosts: []string{"[2001:db8::1]"}, AllowIPAddresses: true}, want: "must not include URL syntax"},
 		{name: "Unicode host", policy: EndpointPolicy{AllowedHosts: []string{"bücher.example"}}, want: "must use an ASCII DNS form"},
 		{name: "Kelvin sign host", policy: EndpointPolicy{AllowedHosts: []string{"K.example"}}, want: "must use an ASCII DNS form"},

@@ -107,10 +107,6 @@ func (p EndpointPolicy) validateEndpoint(field string, purpose endpointPurpose, 
 		return fmt.Errorf("%w: %s host is not allowed: %w", ErrInvalidInput, field, err)
 	}
 
-	if strings.Contains(host, "%") {
-		return fmt.Errorf("%w: %s IPv6 zone identifiers are not allowed", ErrInvalidInput, field)
-	}
-
 	if ip := net.ParseIP(host); ip != nil && !p.AllowIPAddresses {
 		return fmt.Errorf("%w: %s IP address destinations are not allowed", ErrInvalidInput, field)
 	}
@@ -169,7 +165,11 @@ func normalizePolicyHost(value string) (string, error) {
 		return "", fmt.Errorf("endpoint policy host %q contains whitespace", value)
 	}
 
-	if strings.ContainsAny(host, "/@?#[]") {
+	if strings.Contains(host, "%") {
+		return "", errors.New("IPv6 zone identifiers are not allowed")
+	}
+
+	if strings.ContainsAny(host, "/@?#[]") || (strings.Contains(host, ":") && net.ParseIP(host) == nil) {
 		return "", fmt.Errorf("endpoint policy host %q must not include URL syntax", value)
 	}
 
