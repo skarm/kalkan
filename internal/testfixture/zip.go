@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -53,9 +52,7 @@ func extractZIP(zipPath, root string, duplicates DuplicatePolicy) error {
 	defer reader.Close()
 
 	for _, file := range reader.File {
-		name := filepath.Clean(file.Name)
-		if strings.HasPrefix(name, "..") || filepath.IsAbs(name) ||
-			strings.Contains(name, string(filepath.Separator)+".."+string(filepath.Separator)) {
+		if !filepath.IsLocal(file.Name) {
 			return fmt.Errorf("unsafe path %q in %s", file.Name, zipPath)
 		}
 
@@ -63,6 +60,7 @@ func extractZIP(zipPath, root string, duplicates DuplicatePolicy) error {
 			continue
 		}
 
+		name := filepath.Clean(file.Name)
 		if err := extractZIPFile(file, filepath.Join(root, name), flags); err != nil {
 			return fmt.Errorf("extract %s from %s: %w", file.Name, zipPath, err)
 		}

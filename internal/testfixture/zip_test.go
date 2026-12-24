@@ -95,3 +95,12 @@ func TestExtractZIPRejectsUnknownDuplicatePolicy(t *testing.T) {
 		t.Fatalf("invalid policy wrote files: entries=%v, error=%v", entries, err)
 	}
 }
+
+func TestExtractZIPAllowsLocalDoubleDotPrefix(t *testing.T) {
+	archive := writeArchive(t, []archiveEntry{{"..metadata/fixture.xml", "local"}})
+	root := ExtractZIP(t, archive, RejectDuplicates)
+	got, err := os.ReadFile(filepath.Join(root, "..metadata", "fixture.xml"))
+	if err != nil || string(got) != "local" {
+		t.Fatalf("local fixture contents = %q, error = %v", got, err)
+	}
+}
