@@ -521,6 +521,19 @@ func (c *Client) GetCertFromCMS(ctx context.Context, cms Source) ([]*x509.Certif
 }
 
 func readCMSCertificateFile(path string, maxSize int64) ([]byte, error) {
+	data, err := readCMSFile(path, maxSize)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(data) == 0 {
+		return nil, fmt.Errorf("%w: CMS signature is empty", ErrInvalidInput)
+	}
+
+	return data, nil
+}
+
+func readCMSFile(path string, maxSize int64) ([]byte, error) {
 	if maxSize <= 0 || maxSize == math.MaxInt64 {
 		data, err := os.ReadFile(path)
 		if err != nil {

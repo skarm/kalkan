@@ -1433,3 +1433,29 @@ func validCertificateInfoProps() map[ckalkan.CertProp]string {
 		ckalkan.CertPropSubjectOrgUnitName:  "OU=BIN230540004989",
 	}
 }
+
+func TestCMSExtractionRejectsEmptyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "empty.cms")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, limit := range []int64{0, 64} {
+		client := &Client{config: runtimeConfig{maxInputSize: limit}, library: &fakeNative{
+			getCertFromCMSFunc: func([]byte, int, ckalkan.Flag) ([]byte, error) {
+				t.Error("empty CMS reached GetCertFromCMS")
+				return nil, nil
+			},
+			getTimeFromSigFunc: func([]byte, ckalkan.Flag, int) (time.Time, error) {
+				t.Error("empty CMS reached GetTimeFromSig")
+				return time.Time{}, nil
+			},
+		}}
+		if _, err := client.GetCertFromCMS(t.Context(), File(path)); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("GetCertFromCMS with limit %d = %v, want ErrInvalidInput", limit, err)
+		}
+		if _, err := client.GetTimeFromSig(t.Context(), File(path)); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("GetTimeFromSig with limit %d = %v, want ErrInvalidInput", limit, err)
+		}
+	}
+}
