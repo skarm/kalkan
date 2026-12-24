@@ -14,10 +14,11 @@ func zipOutputPlan(outputPath string) (zipPlan, error) {
 		return zipPlan{}, err
 	}
 
-	outDir := filepath.Dir(outputPath)
-	base := filepath.Base(outputPath)
+	// Dir and Join clean "link/.." before the filesystem can resolve link.
+	// Preserve the directory prefix and normalize only the extension.
+	prefix, base := filepath.Split(outputPath)
 
-	if base == "." || base == string(filepath.Separator) || base == "" {
+	if base == "." || base == "" {
 		return zipPlan{}, fmt.Errorf("%w: ZIP output file name is empty", ErrInvalidInput)
 	}
 
@@ -31,9 +32,17 @@ func zipOutputPlan(outputPath string) (zipPlan, error) {
 		return zipPlan{}, fmt.Errorf("%w: ZIP output file name is empty", ErrInvalidInput)
 	}
 
+	var outDir string
+	if len(prefix) <= len(filepath.VolumeName(prefix))+1 {
+		// Keep the separator on filesystem and volume roots.
+		outDir = filepath.Dir(outputPath)
+	} else {
+		outDir = prefix[:len(prefix)-1]
+	}
+
 	return zipPlan{
 		requestedPath: outputPath,
-		desiredPath:   filepath.Join(outDir, nativeName+".zip"),
+		desiredPath:   prefix + nativeName + ".zip",
 		nativeName:    nativeName,
 		outDir:        outDir,
 	}, nil
@@ -106,7 +115,8 @@ func stagedZIPOutputPlan(plan zipPlan) (zipPlan, func(), error) {
 
 	cleanup := func() { _ = os.RemoveAll(stageDir) }
 
-	staged, err := zipOutputPlan(filepath.Join(stageDir, filepath.Base(plan.desiredPath)))
+	// Keep the same uncleaned directory prefix for staging and publication.
+	staged, err := zipOutputPlan(stageDir + string(filepath.Separator) + plan.nativeName + ".zip")
 	if err != nil {
 		cleanup()
 		return zipPlan{}, nil, err

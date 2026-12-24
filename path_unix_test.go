@@ -105,6 +105,40 @@ func TestExtractZIPSignerCertificatePassesSymlinkToNative(t *testing.T) {
 	assertExtractZIPSignerCertificateReceivesPath(t, linkPath)
 }
 
+func TestSignZIPOutputThroughSymlinkParent(t *testing.T) {
+	for _, mode := range []string{"direct", "atomic"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "actual", "sub")
+			if err := os.MkdirAll(target, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(dir, "link")
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			native := &fakeNative{zipConSignFunc: func(req ckalkan.ZipConSignRequest) error {
+				return os.WriteFile(req.OutDir+"/"+req.Name+".zip", []byte("signed"), 0o600)
+			}}
+			client := &Client{library: native, config: runtimeConfig{atomicZIPOutput: mode == "atomic"}}
+			result, err := client.SignZIP(t.Context(), SignZIPRequest{
+				InputPath: t.TempDir(), OutputPath: link + "/../signed.ZIP",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{result.Path, filepath.Join(dir, "actual", "signed.zip")} {
+				if data, err := os.ReadFile(path); err != nil || string(data) != "signed" {
+					t.Fatalf("read %q = %q, %v", path, data, err)
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(dir, "signed.zip")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected output in lexical parent: %v", err)
+			}
+		})
+	}
+}
+
 func TestSignZIPPassesFIFOInputToNative(t *testing.T) {
 	dir := t.TempDir()
 	fifoPath := filepath.Join(dir, "source.zip")

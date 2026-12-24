@@ -11,12 +11,13 @@ import (
 	"unicode/utf8"
 
 	"github.com/skarm/kalkan/ckalkan"
+	"github.com/skarm/kalkan/internal/soap"
 )
 
 const (
-	xmlnsSOAP   = "http://schemas.xmlsoap.org/soap/envelope/"
+	xmlnsSOAP   = soap.EnvelopeNamespace
 	xmlnsSOAP12 = "http://www.w3.org/2003/05/soap-envelope"
-	xmlnsWSU    = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"
+	xmlnsWSU    = soap.WSUNamespace
 	xmlnsDSig   = "http://www.w3.org/2000/09/xmldsig#"
 	xmlnsXML    = "http://www.w3.org/XML/1998/namespace"
 
@@ -25,10 +26,6 @@ const (
 	// SOAP Body references permit only Exclusive XML Canonicalization so their
 	// transforms cannot select a different subset of the referenced body.
 	xmlAlgorithmExclusiveCanonicalization = "http://www.w3.org/2001/10/xml-exc-c14n#"
-
-	soapEnvelopePrefix = `<soap:Envelope xmlns:soap="` + xmlnsSOAP +
-		`" xmlns:wsu="` + xmlnsWSU + `"><soap:Body wsu:Id="`
-	soapEnvelopeBodySuffix = `</soap:Body></soap:Envelope>`
 )
 
 // XMLCanonicalization selects the XML canonicalization algorithm passed to
@@ -234,19 +231,13 @@ func (c *Client) SignWSSE(ctx context.Context, req SignWSSERequest) (*SignedXML,
 	}
 
 	bodyID := req.BodyID
-	if err := validateSOAPBodyID(bodyID); err != nil {
-		return nil, err
-	}
-
 	if req.WrapSOAP {
-		input, err = wrapSOAPBody(input, bodyID)
+		input, err = wrapSOAPBody(input, bodyID, c.configuredMaxInputSize())
 		if err != nil {
 			return nil, err
 		}
-
-		if err := validateBytesSize(input, "WSSE XML input", c.configuredMaxInputSize()); err != nil {
-			return nil, err
-		}
+	} else if err := validateSOAPBodyID(bodyID); err != nil {
+		return nil, err
 	}
 
 	flags, err := xmlSignatureFlags(req.Canonicalization, req.CertificateTimeCheck)
@@ -269,7 +260,12 @@ func (c *Client) SignWSSE(ctx context.Context, req SignWSSERequest) (*SignedXML,
 	return &SignedXML{XML: out}, nil
 }
 
-func wrapSOAPBody(payload []byte, id string) ([]byte, error) {
+func wrapSOAPBody(payload []byte, id string, maxSize int64) ([]byte, error) {
+	logicalLen, limit := soap.Size(payload, id, maxSize)
+	if err := validateInputSize(logicalLen, "WSSE XML input", limit); err != nil {
+		return nil, err
+	}
+
 	if err := validateSOAPBodyID(id); err != nil {
 		return nil, err
 	}
@@ -278,13 +274,12 @@ func wrapSOAPBody(payload []byte, id string) ([]byte, error) {
 		return nil, err
 	}
 
-	logicalLen := len(soapEnvelopePrefix) + len(id) + 2 + len(payload) + len(soapEnvelopeBodySuffix)
 	out := make([]byte, 0, logicalLen+1)
-	out = append(out, soapEnvelopePrefix...)
+	out = append(out, soap.Prefix...)
 	out = append(out, id...)
-	out = append(out, '"', '>')
+	out = append(out, soap.AfterID...)
 	out = append(out, payload...)
-	out = append(out, soapEnvelopeBodySuffix...)
+	out = append(out, soap.Suffix...)
 	out = append(out, 0)
 
 	// Keep the terminator outside the logical XML. The Linux native adapter can

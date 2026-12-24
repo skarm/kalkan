@@ -296,9 +296,21 @@ func TestSignZIPRejectsNonDirectoryNativeInput(t *testing.T) {
 			}
 			// The same payload, passed through its containing directory, must
 			// still be included and cryptographically verified after rejections.
-			signed, err := client.SignZIP(t.Context(), SignZIPRequest{InputPath: inputDir, OutputPath: filepath.Join(outDir, "valid.zip"), CertificateTimeCheck: SkipCertificateTimeCheck})
+			// Exercise the SDK's directory handling as well as the Go output plan.
+			child := filepath.Join(outDir, "child")
+			if err := os.Mkdir(child, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			outputLink := filepath.Join(t.TempDir(), "output-link")
+			if err := os.Symlink(child, outputLink); err != nil {
+				t.Fatal(err)
+			}
+			signed, err := client.SignZIP(t.Context(), SignZIPRequest{InputPath: inputDir, OutputPath: outputLink + "/../valid.zip", CertificateTimeCheck: SkipCertificateTimeCheck})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(outDir, "valid.zip")); err != nil {
+				t.Fatalf("signed ZIP missing from resolved directory: %v", err)
 			}
 			archive, err := zip.OpenReader(signed.Path)
 			if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -213,6 +214,49 @@ func TestMaxInputSizeRejectsMemorySources(t *testing.T) {
 				t.Fatalf("%s error = %v, want max input size rejection", test.name, err)
 			}
 		})
+	}
+}
+
+func TestSignWSSERejectsBeforeAllocatingEnvelope(t *testing.T) {
+	client := &Client{config: runtimeConfig{maxInputSize: 1024}}
+	req := SignWSSERequest{XML: Bytes([]byte("<a/>")), BodyID: strings.Repeat("a", 8<<20), WrapSOAP: true}
+	// TotalAlloc includes background goroutines. Repeat noisy measurements.
+	// Building the envelope would allocate at least 8 MiB on every call.
+	var allocated uint64
+	for range 3 {
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := client.SignWSSE(t.Context(), req)
+		runtime.ReadMemStats(&after)
+		if !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("oversized envelope = %v, want ErrInvalidInput", err)
+		}
+		allocated = after.TotalAlloc - before.TotalAlloc
+		if allocated <= 1<<20 {
+			return
+		}
+	}
+	t.Fatalf("rejecting oversized envelope allocated %d bytes", allocated)
+}
+
+func TestWrappedWSSEInputSizeBoundary(t *testing.T) {
+	const id = "тело"
+	const expected = `<soap:Envelope xmlns:soap="` + xmlnsSOAP + `" xmlns:wsu="` + xmlnsWSU +
+		`"><soap:Body wsu:Id="` + id + `"><a/></soap:Body></soap:Envelope>`
+	native := &fakeNative{signWSSEFunc: func(req ckalkan.SignWSSERequest) ([]byte, error) {
+		if string(req.XML) != expected {
+			t.Fatalf("wrapped XML = %q, want %q", req.XML, expected)
+		}
+		return []byte("signed"), nil
+	}}
+	req := SignWSSERequest{XML: Bytes([]byte("<a/>")), BodyID: id, WrapSOAP: true}
+	client := &Client{library: native, config: runtimeConfig{maxInputSize: int64(len(expected))}}
+	if _, err := client.SignWSSE(t.Context(), req); err != nil {
+		t.Fatalf("exact limit: %v", err)
+	}
+	client.config.maxInputSize--
+	if _, err := client.SignWSSE(t.Context(), req); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("one byte over limit = %v, want ErrInvalidInput", err)
 	}
 }
 

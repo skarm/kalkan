@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/skarm/kalkan"
+	"github.com/skarm/kalkan/internal/soap"
 )
 
 const (
@@ -387,6 +388,14 @@ func (d *payloadDecoder) verifyXMLRequest() kalkan.VerifyXMLRequest {
 }
 
 func (e *payloadEncoder) signWSSERequest(v kalkan.SignWSSERequest) {
+	if v.WrapSOAP {
+		size, limit := soap.Size(v.XML.Describe().Data, v.BodyID, e.inputLimit)
+		if size > limit {
+			e.err = fmt.Errorf("%w: WSSE XML input exceeds maximum input size of %d bytes", kalkan.ErrInvalidInput, limit)
+			return
+		}
+	}
+
 	e.text(v.Alias)
 	e.source(v.XML)
 	e.text(v.BodyID)

@@ -15,6 +15,20 @@ import (
 	"github.com/skarm/kalkan/ckalkan"
 )
 
+func TestWrappedWSSEInputLimitBeforeTransmission(t *testing.T) {
+	req := kalkan.SignWSSERequest{XML: kalkan.Bytes([]byte("<a/>")), BodyID: "body", WrapSOAP: true}
+	if _, err := encodeRequest(opSignWSSE, req, 16); !errors.Is(err, kalkan.ErrInvalidInput) {
+		t.Fatalf("oversized envelope = %v, want ErrInvalidInput", err)
+	}
+	if _, err := encodeRequest(opSignWSSE, req, 1024); err != nil {
+		t.Fatalf("allowed envelope: %v", err)
+	}
+	req.WrapSOAP = false
+	if _, err := encodeRequest(opSignWSSE, req, 16); err != nil {
+		t.Fatalf("unwrapped XML: %v", err)
+	}
+}
+
 type recordingClient struct {
 	t         *testing.T
 	operation string

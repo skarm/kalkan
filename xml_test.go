@@ -248,7 +248,7 @@ func TestSignWSSERejectsInvalidWrappedPayload(t *testing.T) {
 }
 
 func TestWrapSOAPBodyPreservesPayloadAndWSUId(t *testing.T) {
-	wrapped, err := wrapSOAPBody([]byte("<payload><value>ok</value></payload>"), "body-id")
+	wrapped, err := wrapSOAPBody([]byte("<payload><value>ok</value></payload>"), "body-id", 0)
 	if err != nil {
 		t.Fatalf("wrapSOAPBody returned error: %v", err)
 	}
@@ -302,7 +302,7 @@ func TestWrapSOAPBodyRejectsInvalidBodyID(t *testing.T) {
 
 	for _, bodyID := range tests {
 		t.Run(bodyID, func(t *testing.T) {
-			_, err := wrapSOAPBody([]byte("<payload/>"), bodyID)
+			_, err := wrapSOAPBody([]byte("<payload/>"), bodyID, 0)
 			if err == nil || !strings.Contains(err.Error(), "SOAP BodyID") {
 				t.Fatalf("wrapSOAPBody(%q) error = %v, want invalid BodyID error", bodyID, err)
 			}
@@ -357,7 +357,7 @@ func TestWrapSOAPBodyRejectsInvalidPayloads(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := wrapSOAPBody([]byte(test.payload), "body-id")
+			_, err := wrapSOAPBody([]byte(test.payload), "body-id", 0)
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("wrapSOAPBody error = %v, want %q", err, test.want)
 			}

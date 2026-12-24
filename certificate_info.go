@@ -448,11 +448,11 @@ func applyCertificateInfoProperty(info *CertificateInfo, field CertificateInfoFi
 	case CertificateInfoSubjectCountry:
 		info.SubjectCountry = nativePropertyValue(value)
 	case CertificateInfoSubjectSerialNumber:
-		info.SubjectSerialNumber = nativePropertyValue(value)
+		info.SubjectSerialNumber = nativeSubjectAttributes(value)
 	case CertificateInfoSubjectOrganization:
 		info.SubjectOrganization = nativePropertyValue(value)
 	case CertificateInfoSubjectOrganizationalUnit:
-		info.SubjectOrganizationalUnit = nativePropertyValue(value)
+		info.SubjectOrganizationalUnit = nativeSubjectAttributes(value)
 	case CertificateInfoKeyUsage:
 		info.KeyUsage = value
 		info.KeyUsages = splitNativePropertyValues(value)
@@ -842,7 +842,7 @@ func parseNativeCertificateTime(field, value string) (time.Time, error) {
 }
 
 func splitNativePropertyValues(value string) []string {
-	return splitNativeValues(value, strings.TrimSpace)
+	return splitNativeValues(nativePropertyValue(value), strings.TrimSpace)
 }
 
 func splitNativeAttributeValues(value string) []string {
@@ -850,7 +850,9 @@ func splitNativeAttributeValues(value string) []string {
 }
 
 func splitNativeValues(value string, normalize func(string) string) []string {
-	value = nativePropertyValue(value)
+	// Split before removing per-attribute labels. The first value may
+	// already be unlabelled while later attributes still contain '='.
+	value = strings.TrimSpace(value)
 	if value == "" {
 		return nil
 	}
@@ -868,6 +870,17 @@ func splitNativeValues(value string, normalize func(string) string) []string {
 	}
 
 	return values
+}
+
+// nativeSubjectAttributes removes only the first attribute's optional label.
+// Later labels belong to separate values and must not consume the first one.
+func nativeSubjectAttributes(value string) string {
+	value = strings.TrimSpace(value)
+	if i := strings.IndexAny(value, "=,;\n\r"); i >= 0 && value[i] == '=' {
+		return strings.TrimSpace(value[i+1:])
+	}
+
+	return value
 }
 
 func nativePropertyValue(value string) string {
