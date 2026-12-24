@@ -18,8 +18,13 @@ import (
 // The copy preserves every byte outside unqualified ds:Signature Id
 // attributes, including namespaces and encoding.
 func xmlCertificateInput(document []byte) []byte {
-	view, sourceOffset := xmlCertificateScanView(document)
+	// Only a literal Id attribute can be removed. Both UTF-16 byte
+	// orders contain I NUL d. Look before transcoding legacy documents.
+	if !bytes.Contains(document, []byte("Id")) && !bytes.Contains(document, []byte("I\x00d")) {
+		return document
+	}
 
+	view, sourceOffset := xmlCertificateScanView(document)
 	decoder := xml.NewDecoder(bytes.NewReader(view))
 	decoder.CharsetReader = func(_ string, input io.Reader) (io.Reader, error) { return input, nil }
 	// The SDK handles unknown entities and DTD processing.
@@ -65,6 +70,10 @@ func xmlCertificateInput(document []byte) []byte {
 
 			attributeStart := sourceOffset(start + int64(from))
 			attributeEnd := sourceOffset(start + int64(until))
+
+			if out == nil {
+				out = make([]byte, 0, len(document)-(attributeEnd-attributeStart))
+			}
 
 			out = append(out, document[keptFrom:attributeStart]...)
 			keptFrom = attributeEnd

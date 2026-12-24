@@ -3,8 +3,10 @@
 package kalkancrypt
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -118,5 +120,41 @@ func TestPointerHelpersReturnNilForEmptyBuffers(t *testing.T) {
 	}
 	if ptr := ucharPtr([]byte("x")); ptr == nil {
 		t.Fatal("ucharPtr(non-empty) returned nil")
+	}
+}
+
+func BenchmarkReadBase64HashFile(b *testing.B) {
+	for _, size := range []int{1024, 8 << 20} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			path := filepath.Join(b.TempDir(), "payload.b64")
+			if err := os.WriteFile(path, bytes.Repeat([]byte("YWJj"), size/4), 0o600); err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(int64(size))
+			b.ReportAllocs()
+			for b.Loop() {
+				data, err := readBase64HashFile(path)
+				if err != nil || len(data) != size {
+					b.Fatalf("read %d bytes: %v", len(data), err)
+				}
+			}
+		})
+	}
+}
+
+func TestReadHashFileContentsUsesSizeOnlyAsHint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "payload.b64")
+	if err := os.WriteFile(path, []byte("YWJj"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, data := range []string{"", "YQ==", strings.Repeat("YWJj", 1024)} {
+		got, err := readHashFileContents(strings.NewReader(data), info)
+		if err != nil || string(got) != data {
+			t.Fatalf("read %d of %d bytes: %v", len(got), len(data), err)
+		}
 	}
 }

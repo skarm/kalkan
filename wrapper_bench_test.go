@@ -579,3 +579,21 @@ func benchmarkPayload(size int) []byte {
 
 	return data
 }
+
+func BenchmarkVerifyXMLSOAPBindingParallel(b *testing.B) {
+	client := benchmarkClient()
+	document := []byte(validSignedSOAP("#TheBody", ""))
+	request := VerifyXMLRequest{XML: Bytes(document), ExpectedBodyID: "TheBody"}
+	ctx := context.Background()
+	b.SetBytes(int64(len(document)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := client.VerifyXML(ctx, request); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}

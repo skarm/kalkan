@@ -14,6 +14,7 @@ static unsigned long bridge_hash_data(void *funcsPtr, char *algorithm, int flags
 import "C"
 
 import (
+	"bytes"
 	"io"
 	"math"
 	"os"
@@ -80,7 +81,7 @@ func readBase64HashFile(path string) ([]byte, error) {
 		return nil, err
 	}
 
-	data, err := io.ReadAll(io.LimitReader(file, int64(math.MaxInt32)+1))
+	data, err := readHashFileContents(io.LimitReader(file, int64(math.MaxInt32)+1), info)
 	if err != nil {
 		return nil, err
 	}
@@ -90,4 +91,22 @@ func readBase64HashFile(path string) ([]byte, error) {
 	}
 
 	return data, nil
+}
+
+func readHashFileContents(reader io.Reader, info os.FileInfo) ([]byte, error) {
+	// Bound speculative allocation if the file shrinks after Stat. Keep
+	// incremental reads for larger inputs and streams of unknown size.
+	const maxPreallocate = 64 << 20
+	if !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxPreallocate {
+		return io.ReadAll(reader)
+	}
+
+	var buf bytes.Buffer
+	// ReadFrom needs space for its final EOF probe.
+	buf.Grow(int(info.Size()) + bytes.MinRead)
+	if _, err := buf.ReadFrom(reader); err != nil {
+		return nil, err
+	}
+
+	return buf.Bytes(), nil
 }
