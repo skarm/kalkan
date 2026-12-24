@@ -63,6 +63,8 @@ func TestEndpointPolicyRejectsUnsafeEndpointShapes(t *testing.T) {
 	}{
 		{name: "HTTP downgrade", value: "http://trusted.example/path", want: "must use https"},
 		{name: "unlisted host", value: "https://internal.example/path", want: "not in the endpoint allowlist"},
+		{name: "escaped leading space", value: "https://%C2%A0trusted.example/path", want: "whitespace"},
+		{name: "escaped trailing space", value: "https://trusted.example%E3%80%80:443/path", want: "whitespace"},
 		{name: "userinfo", value: "https://user:pass@trusted.example/path", want: "must not contain user information"},
 		{name: "fragment", value: "https://trusted.example/path#fragment", want: "must not contain a fragment"},
 		{name: "empty fragment", value: "https://trusted.example/path?a=b#", want: "must not contain a fragment"},

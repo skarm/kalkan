@@ -68,7 +68,7 @@ func (p EndpointPolicy) validate() error {
 	}
 
 	for _, rawHost := range p.AllowedHosts {
-		host, err := normalizePolicyHost(rawHost)
+		host, err := normalizePolicyHost(strings.TrimSpace(rawHost))
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidInput, err)
 		}
@@ -114,7 +114,7 @@ func (p EndpointPolicy) validateEndpoint(field string, purpose endpointPurpose, 
 	allowedHost := false
 
 	for _, candidate := range p.AllowedHosts {
-		normalized, normalizeErr := normalizePolicyHost(candidate)
+		normalized, normalizeErr := normalizePolicyHost(strings.TrimSpace(candidate))
 		if normalizeErr == nil && normalized == host {
 			allowedHost = true
 			break
@@ -156,7 +156,9 @@ func (p EndpointPolicy) validateEndpoint(field string, purpose endpointPurpose, 
 }
 
 func normalizePolicyHost(value string) (string, error) {
-	host := strings.TrimSuffix(strings.TrimSpace(value), ".")
+	// Only configuration entries permit padding. URL parsing can decode
+	// escaped whitespace that was invisible in the original URL.
+	host := strings.TrimSuffix(value, ".")
 	if host == "" {
 		return "", errors.New("endpoint policy host is empty")
 	}
