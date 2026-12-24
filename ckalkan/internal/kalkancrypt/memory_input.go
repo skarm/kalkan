@@ -2,7 +2,7 @@ package kalkancrypt
 
 import (
 	"bytes"
-	"errors"
+	"fmt"
 )
 
 // inputBytes validates a native input with an explicit length without a copy.
@@ -19,21 +19,17 @@ func inputBytes(value []byte) ([]byte, nativeInt, error) {
 // filePathBytes returns a NUL-terminated copy for native parameters that are
 // interpreted as file paths instead of length-delimited byte sequences.
 func filePathBytes(value []byte) ([]byte, nativeInt, error) {
+	return terminatedInputBytes(value, "file path")
+}
+
+// terminatedInputBytes owns the terminator and preserves the logical input length.
+func terminatedInputBytes(value []byte, field string) ([]byte, nativeInt, error) {
 	if err := checkNativeBytes(value); err != nil {
 		return nil, 0, err
 	}
 
 	if bytes.IndexByte(value, 0) >= 0 {
-		return nil, 0, errors.New("kalkancrypt: file path contains embedded NUL")
-	}
-
-	return terminatedInputBytes(value)
-}
-
-// terminatedInputBytes owns the terminator and preserves the logical input length.
-func terminatedInputBytes(value []byte) ([]byte, nativeInt, error) {
-	if err := checkNativeBytes(value); err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("kalkancrypt: %s contains embedded NUL", field)
 	}
 
 	buf := make([]byte, len(value)+1)
@@ -59,7 +55,7 @@ func cmsInputBytes(value []byte, flags int) ([]byte, nativeInt, error) {
 	}
 
 	if flags&inBase64Flag != 0 {
-		return terminatedInputBytes(value)
+		return terminatedInputBytes(value, "Base64 CMS input")
 	}
 
 	return inputBytes(value)

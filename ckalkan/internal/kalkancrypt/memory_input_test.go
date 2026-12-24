@@ -178,3 +178,11 @@ func TestCMSInputBytesTerminatesBase64WithoutChangingLength(t *testing.T) {
 		})
 	}
 }
+
+func TestCMSBase64RejectsEmbeddedNUL(t *testing.T) {
+	value := []byte("YWJj\x00ZA==")
+	buf, length, err := cmsInputBytes(value, inBase64Flag)
+	if err == nil || !strings.Contains(err.Error(), "NUL") || buf != nil || length != 0 {
+		t.Fatalf("Base64 input = %v/%d, %v, want NUL rejection before native call", buf, length, err)
+	}
+}
