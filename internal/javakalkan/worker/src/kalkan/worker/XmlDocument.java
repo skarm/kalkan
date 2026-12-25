@@ -12,6 +12,7 @@ import org.xml.sax.helpers.DefaultHandler;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -75,7 +76,7 @@ final class XmlDocument {
                 });
         try {
             return builder.parse(new ByteArrayInputStream(encoded));
-        } catch (SAXException error) {
+        } catch (SAXException | IOException error) {
             throw new Failure(
                     Failure.INVALID_ARGUMENT,
                     "XML is malformed or contains a forbidden DTD/entity");
@@ -98,6 +99,13 @@ final class XmlDocument {
         return target;
     }
 
+    boolean isSOAP() {
+        Element root = document.getDocumentElement();
+        String namespace = root.getNamespaceURI();
+        return "Envelope".equals(root.getLocalName())
+                && (SOAP.equals(namespace) || SOAP12.equals(namespace));
+    }
+
     int signatureCount() {
         return document.getElementsByTagNameNS(DS, "Signature").getLength();
     }
@@ -111,7 +119,7 @@ final class XmlDocument {
         if (nodes.getLength() == 0) {
             throw new Failure(Failure.INVALID_ARGUMENT, "XML contains no signature");
         }
-        if (nodes.getLength() > 64) {
+        if (nodes.getLength() > Wire.MAX_CERTIFICATES) {
             throw new Failure(Failure.INVALID_ARGUMENT, "XML contains too many signatures");
         }
         List<Element> signatures = new ArrayList<>();
@@ -127,10 +135,22 @@ final class XmlDocument {
         factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
         factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_STYLESHEET, "");
         Transformer transformer = factory.newTransformer();
+        transformer.setOutputProperty(OutputKeys.METHOD, "xml");
         transformer.setOutputProperty(OutputKeys.ENCODING, "UTF-8");
         transformer.setOutputProperty(OutputKeys.INDENT, "no");
         ByteArrayOutputStream output = new ByteArrayOutputStream();
-        transformer.transform(new DOMSource(document), new StreamResult(output));
+        // The JDK transformer can prefer the parsed document's original encoding
+        // over OutputKeys.ENCODING. Keep all nodes, including prolog comments
+        // and processing instructions, but drop the input encoding metadata.
+        Document source = document;
+        String encoding = document.getXmlEncoding();
+        if (encoding != null && !encoding.equalsIgnoreCase("UTF-8")) {
+            source = DocumentBuilderFactory.newInstance().newDocumentBuilder().newDocument();
+            for (Node node = document.getFirstChild(); node != null; node = node.getNextSibling()) {
+                source.appendChild(source.importNode(node, true));
+            }
+        }
+        transformer.transform(new DOMSource(source), new StreamResult(output));
         return output.toByteArray();
     }
 

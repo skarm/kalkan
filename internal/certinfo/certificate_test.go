@@ -1,4 +1,4 @@
-package javakalkan
+package certinfo
 
 import (
 	"bytes"
@@ -14,8 +14,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/skarm/kalkan/ckalkan"
 )
 
 func TestCertificateSignatureAlgorithmNativeNames(t *testing.T) {
@@ -67,7 +65,7 @@ func TestCertificateSignatureAlgorithmNativeNames(t *testing.T) {
 			}
 			// Metadata must use the encoded algorithm, including when Go's parsed
 			// enum is unknown or does not preserve the original algorithm OID.
-			got, err := certificateProperty(&x509.Certificate{Raw: der, SignatureAlgorithm: x509.SHA256WithRSA}, ckalkan.CertPropSignatureAlg)
+			got, err := SignatureAlgorithm(&x509.Certificate{Raw: der, SignatureAlgorithm: x509.SHA256WithRSA})
 			want := tt.oid
 			if tt.name != "" {
 				want = "signatureAlgorithm=" + tt.name + "(" + tt.oid + ")"
@@ -98,7 +96,7 @@ func TestCertificateSignatureAlgorithmRSAPSS(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := certificateProperty(cert, ckalkan.CertPropSignatureAlg)
+			got, err := SignatureAlgorithm(cert)
 			if err != nil || got != "signatureAlgorithm=rsassaPss(1.2.840.113549.1.1.10)" {
 				t.Fatalf("PSS signature property = %q, %v", got, err)
 			}
@@ -122,11 +120,29 @@ func TestCertificateSignatureAlgorithmGOSTFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := certificateProperty(cert, ckalkan.CertPropSignatureAlg)
+	got, err := SignatureAlgorithm(cert)
 	if err != nil || got != "signatureAlgorithm=GOST 34.311-95 with GOST 34.310-2004(1.2.398.3.10.1.1.1.2)" {
 		t.Fatalf("GOST fixture signature property = %q, %v", got, err)
 	}
-	if _, err := certificateProperty(&x509.Certificate{Raw: []byte("not DER")}, ckalkan.CertPropSignatureAlg); err == nil {
+	if _, err := SignatureAlgorithm(&x509.Certificate{Raw: []byte("not DER")}); err == nil {
 		t.Fatal("malformed certificate algorithm accepted")
+	}
+}
+
+func TestSubjectAttributeWhitespace(t *testing.T) {
+	oid := asn1.ObjectIdentifier{2, 5, 4, 11}
+	cert := &x509.Certificate{Subject: pkix.Name{Names: []pkix.AttributeTypeAndValue{
+		{Type: oid, Value: " Sales, BIN999 "},
+		{Type: oid, Value: " BIN123456789021 "},
+	}}}
+	if got := Identifier(cert.Subject.Names, oid.String(), "BIN"); got != "123456789021" {
+		t.Fatalf("BIN = %q", got)
+	}
+	got, size := Attribute(cert, oid.String(), "OU")
+	if got != "Sales, BIN999\nOU=BIN123456789021" || size != len("OU= Sales, BIN999 \nOU= BIN123456789021 ") {
+		t.Fatalf("OU = %q, original size = %d", got, size)
+	}
+	if got, size := Attribute(cert, "2.5.4.10", "O"); got != "" || size != 0 {
+		t.Fatalf("missing organization = %q, size = %d", got, size)
 	}
 }

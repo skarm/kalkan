@@ -181,8 +181,9 @@ func TestSignWSSEDoesNotCopyOutput(t *testing.T) {
 	})}
 
 	signed, err := client.SignWSSE(context.Background(), SignWSSERequest{
-		XML:    Bytes([]byte("<payload/>")),
-		BodyID: "body-id",
+		XML:      Bytes([]byte("<payload/>")),
+		WrapSOAP: true,
+		BodyID:   "body-id",
 	})
 	if err != nil {
 		t.Fatalf("SignWSSE returned error: %v", err)
@@ -383,7 +384,8 @@ func TestSignWSSEUsesRequestedCanonicalization(t *testing.T) {
 	client := &Client{session: newNativeBackend(native)}
 
 	_, err := client.SignWSSE(context.Background(), SignWSSERequest{
-		XML:              Bytes([]byte("<soap:Envelope/>")),
+		XML:              Bytes([]byte("<payload/>")),
+		WrapSOAP:         true,
 		BodyID:           "TheBody",
 		Canonicalization: XMLCanonicalizationExclusiveWithComments,
 	})
@@ -595,5 +597,29 @@ func TestSignXMLValidatesBeforeNativeLock(t *testing.T) {
 	close(releaseHash)
 	if err := <-hashDone; err != nil {
 		t.Fatalf("in-flight Hash returned error: %v", err)
+	}
+}
+
+func TestSignWSSERejectsUnverifiableEnvelopeBeforeSigning(t *testing.T) {
+	client := &Client{session: newNativeBackend(&fakeSDK{signWSSEFunc: func(ckalkan.SignWSSERequest) ([]byte, error) {
+		t.Fatal("invalid SOAP reached backend")
+		return nil, nil
+	}})}
+	const start = `<s:Envelope xmlns:s="` + xmlnsSOAP + `" xmlns:u="` + xmlnsWSU + `"><s:Body u:Id="body">`
+	const end = `</s:Body></s:Envelope>`
+	for _, tc := range []struct {
+		name, doc string
+		wrap      bool
+	}{
+		{"nested body", start + "<x><s:Body/></x>" + end, false},
+		{"body as payload", `<s:Body xmlns:s="` + xmlnsSOAP + `"/>`, true},
+		{"processing instruction", start + "<x><?abc xyz?></x>" + end, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := client.SignWSSE(t.Context(), SignWSSERequest{XML: Bytes([]byte(tc.doc)), WrapSOAP: tc.wrap, BodyID: "body"})
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("SignWSSE: %v", err)
+			}
+		})
 	}
 }

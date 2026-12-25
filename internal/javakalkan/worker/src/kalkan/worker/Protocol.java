@@ -1,6 +1,5 @@
 package kalkan.worker;
 
-import static kalkan.worker.Arguments.string;
 import static kalkan.worker.Arguments.utf8;
 
 import java.io.BufferedInputStream;
@@ -20,13 +19,9 @@ import java.util.Arrays;
 
 /** Binary request framing, response limits and host callbacks; owns no cryptographic state. */
 final class Protocol implements EvidenceFetcher {
-    private static final int SUCCESS = 0;
-    private static final int FETCH_REQUEST = 5;
-    private static final int FETCH_RESPONSE = 100;
-    private static final int MAX_REQUEST_FIELDS = 16;
-
     private final DataInputStream input;
     private final DataOutputStream output;
+    private int callbacks;
     private int maxOutput = 64 * 1024 * 1024;
 
     Protocol(InputStream input, OutputStream output) {
@@ -60,28 +55,28 @@ final class Protocol implements EvidenceFetcher {
                 return; // Invalid framing cannot be safely resynchronized.
             }
 
-            if (executeRequest(session, opcode, request)) {
-                return;
-            }
+            executeRequest(session, opcode, request);
         }
     }
 
-    private boolean executeRequest(Session session, int opcode, byte[][] request)
+    private void executeRequest(Session session, int opcode, byte[][] request)
             throws IOException {
         try {
+            callbacks = 0;
             session.beginOperation();
             byte[][] response = session.dispatch(opcode, request);
-            if (opcode != Session.INITIALIZE) {
+            if (opcode != Wire.Init.CODE) {
                 checkOutputLimit(response);
             }
-            writeResponse(output, SUCCESS, response);
-            return opcode == Session.CLOSE;
+            writeResponse(output, Wire.SUCCESS, response);
         } catch (Failure e) {
             writeFailure(e.status, e.getMessage());
         } catch (CertificateExpiredException e) {
             writeFailure(Failure.CRYPTO_ERROR, "Certificate has expired");
         } catch (CertificateNotYetValidException e) {
             writeFailure(Failure.CRYPTO_ERROR, "Certificate is not yet valid");
+        } catch (LinkageError e) {
+            writeFailure(Failure.UNSUPPORTED, "Incompatible or missing Java runtime dependency");
         } catch (NoSuchAlgorithmException e) {
             writeFailure(
                     Failure.UNSUPPORTED,
@@ -96,7 +91,6 @@ final class Protocol implements EvidenceFetcher {
                 Arrays.fill(field, (byte) 0);
             }
         }
-        return false;
     }
 
     private void checkOutputLimit(byte[][] response) throws Failure {
@@ -109,23 +103,33 @@ final class Protocol implements EvidenceFetcher {
 
     @Override
     public byte[] fetch(String method, String url, byte[] body) throws Exception {
+        if (++callbacks > Wire.MAX_CALLBACKS) {
+            throw new Failure(Failure.CRYPTO_ERROR, "Too many network requests");
+        }
+        if (url.length() > Wire.MAX_TEXT || body.length > Wire.MAX_FETCH_BODY) {
+            throw new Failure(Failure.INVALID_ARGUMENT, "Network request exceeds protocol limits");
+        }
         validateEndpoint(url);
-        writeResponse(output, FETCH_REQUEST, new byte[][] {utf8(method), utf8(url), body});
+        byte[][] request = new Wire.Fetch(method, url, body).encode();
+        if (request[Wire.FETCH_URL_INDEX].length > Wire.MAX_TEXT) {
+            throw new Failure(Failure.INVALID_ARGUMENT, "Network URL exceeds protocol limit");
+        }
+        writeResponse(output, Wire.FETCH_REQUEST, request);
 
         int opcode = input.readInt();
-        byte[][] response = readRequest(input);
-        if (opcode != FETCH_RESPONSE || response.length != 2) {
+        Wire.FetchReply response = Wire.FetchReply.decode(readRequest(input));
+        if (opcode != Wire.FETCH_RESPONSE) {
             throw new Failure(Failure.INVALID_ARGUMENT, "Invalid revocation transport response");
         }
-        if (!string(response[0]).equals("ok")) {
+        if (!response.Status().equals("ok")) {
             throw new Failure(
                     Failure.CRYPTO_ERROR,
-                    "Revocation response could not be fetched: " + string(response[1]));
+                    "Revocation response could not be fetched: " + Arguments.string(response.Body()));
         }
-        if (response[1].length == 0) {
+        if (response.Body().length == 0) {
             throw new Failure(Failure.CRYPTO_ERROR, "Revocation server returned an empty response");
         }
-        return response[1];
+        return response.Body();
     }
 
     private static void validateEndpoint(String url) throws Failure {
@@ -156,7 +160,7 @@ final class Protocol implements EvidenceFetcher {
 
     private static byte[][] readRequest(DataInputStream input) throws IOException, Failure {
         int count = input.readInt();
-        if (count < 0 || count > MAX_REQUEST_FIELDS) {
+        if (count < 0 || count > Wire.MAX_REQUEST_FIELDS) {
             throw new Failure(Failure.INVALID_ARGUMENT, "Invalid request field count");
         }
 

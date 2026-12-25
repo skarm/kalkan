@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,7 +57,7 @@ func runTestWorker(mode string) {
 			return
 		}
 		if opcode == 0 {
-			write(0, []byte("kalkan-java/1"))
+			write(0, []byte(wireVersion))
 			continue
 		}
 		if opcode == 10 {
@@ -72,6 +73,44 @@ func runTestWorker(mode string) {
 			continue
 		}
 		switch mode {
+		case "unexpected-ocsp":
+			write(wireSuccess, []byte("OK"), []byte{1})
+		case "missing-ocsp":
+			write(wireSuccess, []byte("OK"), nil)
+		case "unchanged-cms":
+			switch opcode {
+			case wireHashCode:
+				// The same placeholder digest is used when creating and reading the ZIP.
+				write(wireSuccess, make([]byte, 32))
+			case wireSignCMSCode:
+				write(wireSuccess, args[6])
+			default:
+				write(wireUnsupported, []byte("unexpected operation"))
+			}
+		case "wrong-payload":
+			write(wireSuccess, []byte("different payload"), nil, []byte("OK"))
+		case "empty-dsig":
+			write(wireSuccess, []byte(`<x><Signature xmlns="http://www.w3.org/2000/09/xmldsig#"/></x>`), []byte("0"), []byte("0"))
+		case "unsigned-xml":
+			write(wireSuccess, []byte("<doc/>"), []byte("0"), []byte("0"))
+		case "bad-ocsp":
+			write(wireSuccess, []byte("OK"), []byte{1})
+		case "bad-signer":
+			write(wireSuccess, nil, []byte{1}, []byte("OK"))
+		case "bad-xml":
+			write(wireSuccess, []byte{1}, []byte("0"), []byte("0"))
+		case "bad-cms", "bad-hash-signature", "bad-export", "bad-cms-cert", "bad-xml-cert":
+			write(wireSuccess, []byte{1})
+		case "missing-signer":
+			write(wireSuccess, nil, nil, []byte("OK"))
+		case "bad-text", "short-hash":
+			write(wireSuccess, []byte{0xff})
+		case "bad-error":
+			write(wireCryptoError, []byte{0xff})
+		case "bad-callback":
+			write(wireFetchRequest, []byte("GET"), []byte{0xff}, nil)
+		case "empty-list-item", "empty-signature":
+			write(wireSuccess, nil)
 		case "network":
 			write(5, []byte("POST"), []byte(os.Getenv("KALKAN_JAVA_TEST_URL")), []byte("OCSP request"))
 		case "hang":
@@ -128,18 +167,29 @@ func TestCanceledOperationTerminatesSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	c = c.WithContext(ctx)
-	_, err := c.HashData(ckalkan.SHA256, 0, []byte("payload"))
+	_, err := c.HashData(SHA256, Input{Data: []byte("payload")})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Hash = %v, want deadline", err)
 	}
 	c = c.WithContext(context.Background())
-	if _, err := c.HashData(ckalkan.SHA256, 0, nil); !errors.Is(err, ErrWorkerFailed) {
-		t.Fatalf("reuse = %v, want failed worker", err)
+	_, err = c.HashData(SHA256, Input{})
+	if !errors.Is(err, ErrWorkerFailed) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("reuse = %v, want failed worker without previous deadline", err)
+	}
+	if err := c.SetProxy(Proxy{}); !errors.Is(err, ErrWorkerFailed) {
+		t.Fatalf("SetProxy after termination = %v, want failed worker", err)
 	}
 	select {
 	case <-c.exited:
 	case <-time.After(5 * time.Second):
 		t.Fatal("worker was not reaped")
+	}
+}
+
+func TestWorkerSigningContract(t *testing.T) {
+	req := wireSignCMS{Alias: "alias", Detached: true, IncludeCertificate: false, SkipTime: true, Timestamp: false}.request()
+	if req.opcode != 3 || len(req.fields) != 8 || string(req.fields[2]) != "1" || string(req.fields[3]) != "0" || string(req.fields[4]) != "1" || string(req.fields[5]) != "0" {
+		t.Fatalf("unexpected signing contract: %+v", req)
 	}
 }
 
@@ -150,11 +200,11 @@ func TestCanceledContextDoesNotLeakBetweenOperations(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := operation.WithContext(ctx).HashData(ckalkan.SHA256, 0, nil); !errors.Is(err, context.Canceled) {
+	if _, err := operation.WithContext(ctx).HashData(SHA256, Input{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled operation = %v", err)
 	}
 	// Cancellation before IPC leaves the session and other operations usable.
-	if digest, err := operation.HashData(ckalkan.SHA256, 0, nil); err != nil || len(digest) != 32 {
+	if digest, err := operation.HashData(SHA256, Input{}); err != nil || len(digest) != 32 {
 		t.Fatalf("independent operation = %x, %v", digest, err)
 	}
 }
@@ -166,7 +216,7 @@ func TestOperationErrorsPreserveSession(t *testing.T) {
 			if err := c.Init(); err != nil {
 				t.Fatal(err)
 			}
-			_, err := c.HashData(ckalkan.SHA256, 0, nil)
+			_, err := c.HashData(SHA256, Input{})
 			if err == nil || errors.Is(err, ErrWorkerFailed) {
 				t.Fatalf("operation = %v, want recoverable error", err)
 			}
@@ -176,7 +226,7 @@ func TestOperationErrorsPreserveSession(t *testing.T) {
 					t.Fatalf("limit error = %#v, %v", limit, err)
 				}
 			}
-			if digest, err := c.HashData(ckalkan.SHA256, 0, nil); err != nil || len(digest) != 32 {
+			if digest, err := c.HashData(SHA256, Input{}); err != nil || len(digest) != 32 {
 				t.Fatalf("recovery = %x, %v", digest, err)
 			}
 		})
@@ -195,7 +245,7 @@ func TestUnexpectedExitAndTruncatedResponse(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, err = c.HashData(ckalkan.SHA256, 0, nil)
+				_, err = c.HashData(SHA256, Input{})
 			}
 			if !errors.Is(err, ErrWorkerFailed) || errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("failure = %v, want immediate worker failure", err)
@@ -222,7 +272,7 @@ func TestCancellationClosesReaderWithWriterStillOpen(t *testing.T) {
 	c.input, c.output, c.reader = input, output, bufio.NewReader(output)
 	done := make(chan error, 1)
 	go func() {
-		_, err := c.HashData(ckalkan.SHA256, 0, nil)
+		_, err := c.HashData(SHA256, Input{})
 		done <- err
 	}()
 	select {
@@ -232,5 +282,172 @@ func TestCancellationClosesReaderWithWriterStillOpen(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("cancellation waits for a writer retained outside the worker")
+	}
+}
+
+func TestMalformedWorkerResultsEndSession(t *testing.T) {
+	for _, mode := range []string{
+		"bad-text", "bad-error", "bad-callback", "missing-signer", "short-hash",
+		"empty-list-item", "empty-signature", "bad-cms", "bad-hash-signature", "bad-xml", "unsigned-xml", "empty-dsig", "wrong-payload",
+		"bad-export", "bad-cms-cert", "bad-xml-cert", "unexpected-ocsp", "missing-ocsp", "bad-ocsp", "bad-signer",
+	} {
+		t.Run(mode, func(t *testing.T) {
+			c := testClient(t, mode)
+			if err := c.Init(); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			switch mode {
+			case "bad-cms":
+				_, err = c.SignCMS(SignRequest{})
+			case "bad-hash-signature":
+				_, err = c.SignHash(SignOptions{}, make([]byte, 32))
+			case "wrong-payload":
+				sig, readErr := os.ReadFile("../../testdata/cms/individual_attached.der")
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				_, err = c.VerifyCMS(VerifyRequest{Signature: Input{Data: sig}})
+			case "bad-xml", "unsigned-xml", "empty-dsig":
+				_, err = c.SignXML(XMLRequest{})
+			case "bad-export":
+				_, err = c.ExportCertificate()
+			case "bad-cms-cert":
+				_, err = c.CMSCertificates(Input{})
+			case "bad-xml-cert":
+				_, err = c.XMLCertificates(nil)
+			case "unexpected-ocsp":
+				_, err = c.ValidateCertificate(ValidationRequest{Mode: RevocationModeNone})
+			case "missing-ocsp", "bad-ocsp":
+				_, err = c.ValidateCertificate(ValidationRequest{Mode: RevocationModeOCSP, ReturnOCSP: true})
+			case "missing-signer", "bad-signer":
+				_, err = c.VerifyCMS(VerifyRequest{SignerID: 1})
+			case "bad-text":
+				_, err = c.VerifyXML(XMLRequest{})
+			case "empty-list-item":
+				_, err = c.CMSCertificates(Input{})
+			case "empty-signature":
+				_, err = c.SignCMS(SignRequest{})
+			default:
+				_, err = c.HashData(SHA256, Input{})
+			}
+			if !errors.Is(err, ErrWorkerFailed) || !errors.Is(c.Err(), ErrWorkerFailed) {
+				t.Fatalf("call=%v, session=%v", err, c.Err())
+			}
+		})
+	}
+}
+
+func TestTemporaryClasspathSeparator(t *testing.T) {
+	c := testClient(t, "ok")
+	dir := filepath.Join(t.TempDir(), "time"+string(os.PathListSeparator)+"day")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
+	t.Setenv("TEMP", dir)
+	if err := c.Init(); !errors.Is(err, ErrInvalidInput) || c.cmd != nil || c.directory != "" {
+		t.Fatalf("worker initialized with invalid temporary path: %v", err)
+	}
+}
+
+func TestXMLReplyBindsSignatureToRequestedNode(t *testing.T) {
+	const doc = `<x Id="body"><Signature xmlns="http://www.w3.org/2000/09/xmldsig#"><SignedInfo><CanonicalizationMethod Algorithm="c"/><SignatureMethod Algorithm="s"/><Reference URI="#body"><DigestMethod Algorithm="d"/><DigestValue>YQ==</DigestValue></Reference></SignedInfo><SignatureValue>Yg==</SignatureValue></Signature></x>`
+	valid := func(data string) bool {
+		return signedXML(XMLRequest{XML: []byte(`<x Id="body"/>`), SignNodeID: "body"}, wireSignXMLReply{XML: []byte(data), Previous: "0", Inserted: "0"}, false)
+	}
+	for _, attr := range []string{`ID="body"`, `id="body"`, `xml:id="body"`, `xmlns:w="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" w:Id="body"`} {
+		if !valid(strings.Replace(doc, `Id="body"`, attr, 1)) {
+			t.Errorf("valid ID rejected %s", attr)
+		}
+	}
+	if !valid(doc) {
+		t.Fatal("valid shape rejected")
+	}
+	for _, bad := range []string{
+		strings.Replace(doc, "#body", "#other", 1),
+		strings.Replace(doc, `Id="body"`, `Id="other"`, 1),
+		strings.Replace(doc, `Id="body"`, `Id="body" ID="body"`, 1),
+		strings.Replace(doc, `Id="body"`, `Id="body" Id="other"`, 1),
+		strings.Replace(doc, `Id="body"`, `xmlns:w="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:v="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" w:Id="body" v:Id="other"`, 1),
+		strings.Replace(doc, `</x>`, `<other xml:id="body"/></x>`, 1),
+		strings.Replace(doc, `URI="#body"`, `xmlns:x="urn:custom" x:URI="#body"`, 1),
+		strings.Replace(doc, `URI="#body"`, `URI="#other" URI="#body"`, 1),
+		strings.Replace(doc, `URI="#body"`, `xmlns:x="urn:custom" x:URI="#other" URI="#body"`, 1),
+		strings.Replace(doc, `Algorithm="d"`, `xmlns:x="urn:custom" x:Algorithm="x" Algorithm="d"`, 1),
+		strings.Replace(doc, `Id="body"`, `xmlns:p="urn:custom" p:Id="body"`, 1),
+		strings.Replace(doc, `Algorithm="d"`, `xmlns:x="urn:custom" x:Algorithm="d"`, 1),
+		strings.Replace(doc, `Algorithm="c"`, `Algorithm="a" Algorithm="c"`, 1),
+		strings.Replace(doc, "<SignatureValue>Yg==</SignatureValue>", "", 1),
+		strings.Replace(doc, "YQ==", "", 1),
+		strings.Replace(doc, "Yg==", "!", 1),
+		strings.Replace(doc, "<DigestMethod Algorithm=\"d\"/>", "", 1),
+		strings.ReplaceAll(doc, "SignedInfo", "Other"),
+		strings.ReplaceAll(doc, "Reference", "Other"),
+		strings.Replace(doc, "</Signature>", "<SignatureValue>YQ==</SignatureValue></Signature>", 1),
+		doc + doc,
+	} {
+		if valid(bad) {
+			t.Fatalf("accepted %s", bad)
+		}
+	}
+}
+
+func TestXMLReplyAppendContract(t *testing.T) {
+	const sig = `<Signature xmlns="http://www.w3.org/2000/09/xmldsig#"><SignedInfo><CanonicalizationMethod Algorithm="c"/><SignatureMethod Algorithm="s"/><Reference URI="#body"><DigestMethod Algorithm="d"/><DigestValue>YQ==</DigestValue></Reference></SignedInfo><SignatureValue>Yg==</SignatureValue></Signature>`
+	const root = `<root xmlns:p="urn:slot" Id="body">`
+	const old = root + `<p:slot/>` + sig + `</root>`
+	fresh := strings.Replace(sig, "Yg==", "Yw==", 1)
+	doc := root + `<p:slot>` + fresh + `</p:slot>` + sig + `</root>`
+	req := XMLRequest{XML: []byte(old), SignNodeID: "body", ParentSignNode: "p:slot", ParentNamespace: "urn:slot"}
+	reply := wireSignXMLReply{XML: []byte(doc), Previous: "1", Inserted: "0"}
+	if !signedXML(req, reply, false) {
+		t.Fatal("valid insertion before the old signature rejected")
+	}
+	for _, tc := range []struct{ name, xml, previous, inserted string }{
+		{"unchanged", old, "1", "0"},
+		{"stale-count", doc, "0", "0"},
+		{"missing", strings.Replace(doc, fresh, "", 1), "1", "0"},
+		{"wrong-index", doc, "1", "1"},
+		{"invalid-index", doc, "1", "-1"},
+		{"oversized-count", doc, "64", "0"},
+		{"invalid-count", doc, "x", "0"},
+		{"old-matches-new-does-not", strings.Replace(doc, "#body", "#other", 1), "1", "0"},
+		{"changed-old", strings.Replace(doc, sig, fresh, 1), "1", "0"},
+		{"wrong-parent", strings.ReplaceAll(doc, "p:slot", "p:other"), "1", "0"},
+		{"wrong-namespace", strings.Replace(doc, "urn:slot", "urn:other", 1), "1", "0"},
+		{"nested", strings.Replace(doc, "</Signature>", "<KeyInfo>"+sig+"</KeyInfo></Signature>", 1), "1", "0"},
+		{"extra", strings.Replace(doc, "</root>", sig+"</root>", 1), "1", "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := New(Config{}).WithContext(t.Context())
+			out, err := c.decodeSignedXML(req, wireSignXMLReply{XML: []byte(tc.xml), Previous: tc.previous, Inserted: tc.inserted}, false)
+			if out != nil || !errors.Is(err, ErrWorkerFailed) || !errors.Is(c.Err(), ErrWorkerFailed) {
+				t.Fatalf("out=%v error=%v session=%v", out, err, c.Err())
+			}
+		})
+	}
+}
+
+func TestUnchangedCMSReplyEndsSession(t *testing.T) {
+	read := func(name string) []byte {
+		t.Helper()
+		data, err := os.ReadFile("../../testdata/cms/individual_" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	attached, detached, data := read("attached.der"), read("detached.der"), read("document.txt")
+	for _, req := range []SignRequest{{Existing: attached, Data: Input{Data: data}}, {Data: Input{Data: attached, Encoding: DER}}, {Existing: detached, Data: Input{Data: data}, Detached: true}} {
+		c := testClient(t, "unchanged-cms")
+		if err := c.Init(); err != nil {
+			t.Fatal(err)
+		}
+		out, err := c.SignCMS(req)
+		if out != nil || !errors.Is(err, ErrWorkerFailed) || !errors.Is(c.Err(), ErrWorkerFailed) {
+			t.Errorf("unchanged CMS returned %d bytes: %v session=%v", len(out), err, c.Err())
+		}
 	}
 }

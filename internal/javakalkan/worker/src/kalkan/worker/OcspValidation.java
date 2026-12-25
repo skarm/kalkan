@@ -62,7 +62,7 @@ final class OcspValidation {
     byte[] check(
             X509Certificate certificate,
             X509Certificate issuer,
-            List<X509Certificate> chain,
+            ValidatedChain chain,
             String source)
             throws Exception {
         CertificateID expected =
@@ -199,7 +199,7 @@ final class OcspValidation {
     private void requireAuthorizedResponder(
             BasicOCSPResp response,
             X509Certificate issuer,
-            List<X509Certificate> chain,
+            ValidatedChain chain,
             Date now,
             Date produced)
             throws Exception {
@@ -251,7 +251,7 @@ final class OcspValidation {
     private void requireAuthorizedDelegate(
             X509Certificate responder,
             X509Certificate issuer,
-            List<X509Certificate> chain,
+            ValidatedChain chain,
             Set<X509Certificate> candidates,
             Date now)
             throws Exception {
@@ -269,7 +269,8 @@ final class OcspValidation {
         }
         requireDigitalSignature(responder, "OCSP responder");
 
-        List<X509Certificate> pool = new ArrayList<>(chain);
+        List<X509Certificate> pool = new ArrayList<>(chain.certificates());
+        pool.add(chain.trustAnchor());
         pool.addAll(candidates);
         pool.add(responder);
         pathValidator.validate(responder, pool, now);

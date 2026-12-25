@@ -29,6 +29,7 @@ import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Set;
@@ -138,12 +139,12 @@ final class CrlValidation {
 
     private static X509CRL selectNewest(
             List<X509CRL> candidates, X509Certificate issuer, Date checkTime) throws Exception {
-        X509CRL newest = null;
+        Date validationTime = checkTime == null ? new Date() : checkTime;
+        List<Publication> current = new ArrayList<>();
         for (X509CRL candidate : candidates) {
             if (!candidate.getIssuerX500Principal().equals(issuer.getSubjectX500Principal())) {
                 continue;
             }
-            Date validationTime = checkTime == null ? new Date() : checkTime;
             if (!isCurrent(candidate, validationTime) || !hasValidSignature(candidate, issuer)) {
                 continue;
             }
@@ -151,16 +152,43 @@ final class CrlValidation {
             requireSupportedScope(candidate);
             requireIssuerKeyIdentifier(candidate, issuer);
             requireSupportedEntries(candidate);
-            if (newest == null || isNewer(candidate, newest)) {
-                newest = candidate;
-            }
+            current.add(new Publication(candidate, number(candidate)));
         }
-        if (newest == null) {
+        if (current.isEmpty()) {
             throw new Failure(
                     Failure.CRYPTO_ERROR,
                     "No current authenticated full CRL matches the certificate issuer");
         }
-        return newest;
+        // An unnumbered publication cannot hide a conflict between two numbered ones.
+        current.sort(
+                Comparator.comparing((Publication p) -> p.crl().getThisUpdate())
+                        .thenComparing(
+                                Publication::number,
+                                Comparator.nullsFirst(Comparator.naturalOrder())));
+        Publication previous = null;
+        BigInteger lastNumber = null;
+        for (Publication item : current) {
+            if (previous != null
+                    && item.crl().getThisUpdate().equals(previous.crl().getThisUpdate())) {
+                if (Arrays.equals(item.crl().getTBSCertList(), previous.crl().getTBSCertList())) {
+                    continue;
+                }
+                if (previous.number() == null || item.number() == null) {
+                    throw new Failure(
+                            Failure.CRYPTO_ERROR,
+                            "Conflicting CRLs have the same publication time and no comparable numbers");
+                }
+            }
+            if (item.number() != null) {
+                if (lastNumber != null && item.number().compareTo(lastNumber) <= 0) {
+                    throw new Failure(
+                            Failure.CRYPTO_ERROR, "CRLs have conflicting numbers or publication times");
+                }
+                lastNumber = item.number();
+            }
+            previous = item;
+        }
+        return current.get(current.size() - 1).crl();
     }
 
     private static boolean isCurrent(X509CRL crl, Date validationTime) {
@@ -240,28 +268,5 @@ final class CrlValidation {
         return number.getValue();
     }
 
-    private static boolean isNewer(X509CRL candidate, X509CRL previous) throws Exception {
-        if (Arrays.equals(candidate.getTBSCertList(), previous.getTBSCertList())) {
-            return false;
-        }
-        BigInteger candidateNumber = number(candidate);
-        BigInteger previousNumber = number(previous);
-        int timeOrder = candidate.getThisUpdate().compareTo(previous.getThisUpdate());
-        if (candidateNumber != null && previousNumber != null) {
-            int numberOrder = candidateNumber.compareTo(previousNumber);
-            if (numberOrder == 0
-                    || (timeOrder != 0
-                            && Integer.signum(timeOrder) != Integer.signum(numberOrder))) {
-                throw new Failure(
-                        Failure.CRYPTO_ERROR, "CRLs have conflicting numbers or publication times");
-            }
-            return numberOrder > 0;
-        }
-        if (timeOrder == 0) {
-            throw new Failure(
-                    Failure.CRYPTO_ERROR,
-                    "Conflicting CRLs have the same publication time and no comparable numbers");
-        }
-        return timeOrder > 0;
-    }
+    private record Publication(X509CRL crl, BigInteger number) {}
 }

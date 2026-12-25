@@ -14,6 +14,18 @@ import (
 	"github.com/skarm/kalkan/ckalkan"
 )
 
+func TestNativeValidationRejectsExplicitUnixSecondZero(t *testing.T) {
+	client := &Client{session: newNativeBackend(&fakeSDK{})}
+	for _, at := range []time.Time{time.Unix(0, 0), time.Unix(0, 999999999)} {
+		_, err := client.ValidateCertificate(t.Context(), ValidateCertificateRequest{
+			Certificate: Bytes([]byte("cert")), Mode: CertificateValidationNone, CheckTime: at,
+		})
+		if !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("CheckTime %v = %v, want ErrInvalidInput", at, err)
+		}
+	}
+}
+
 func TestValidateCertificateMapsOCSPRequest(t *testing.T) {
 	checkTime := time.Unix(1_700_000_000, 0).UTC()
 	native := &fakeSDK{
@@ -549,22 +561,20 @@ func TestValidationErrorsWrapErrInvalidInput(t *testing.T) {
 		{
 			name: "unsupported detached CMS data encoding",
 			run: func() error {
-				_, _, err := cmsDataInput(DER([]byte("data")), 0)
+				err := validateCMSData(DER([]byte("data")), 0)
 				return err
 			},
 		},
 		{
 			name: "unknown CMS output format",
 			run: func() error {
-				_, err := cmsOutputFlag(CMSOutputFormat(99))
-				return err
+				return validateSigningOptions(CMSOutputFormat(99), DefaultCertificateTimeCheck)
 			},
 		},
 		{
 			name: "unknown certificate time check",
 			run: func() error {
-				_, err := certificateTimeCheckFlag(CertificateTimeCheck(99))
-				return err
+				return validateTimeCheck(CertificateTimeCheck(99))
 			},
 		},
 		{
@@ -596,8 +606,7 @@ func TestValidationErrorsWrapErrInvalidInput(t *testing.T) {
 		{
 			name: "unknown XML canonicalization",
 			run: func() error {
-				_, err := xmlCanonicalizationFlag(XMLCanonicalization(99))
-				return err
+				return validateXMLSettings(XMLCanonicalization(99), DefaultCertificateTimeCheck)
 			},
 		},
 	}

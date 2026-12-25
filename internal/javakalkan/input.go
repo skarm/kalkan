@@ -1,95 +1,92 @@
 package javakalkan
 
 import (
-	"bytes"
+	"encoding/base64"
+	"errors"
 	"fmt"
-	"io"
-	"math"
 	"os"
+
+	"github.com/skarm/kalkan/internal/fileinput"
+	"github.com/skarm/kalkan/internal/peminput"
 )
 
-func (c *Operation) readFile(path string) ([]byte, error) {
-	// The pipe protocol and Java arrays use signed 32-bit lengths. Reject an
-	// oversized file before buffering it, even without a caller-specified cap.
-	limit := int64(math.MaxInt32)
+// HTTP responses, local CRL bundles and ZIP archives share this hard cap.
+const maxEvidenceSize int64 = 64 << 20
+
+var errEvidenceSize = fmt.Errorf("%w: input exceeds size limit", ErrInvalidInput)
+
+func (c *Operation) evidenceLimit() int64 {
 	if c.cfg.MaxInputSize > 0 {
-		limit = min(limit, c.cfg.MaxInputSize)
+		return min(c.cfg.MaxInputSize, maxEvidenceSize)
 	}
 
-	return c.readRegularFile(path, limit)
+	return maxEvidenceSize
 }
 
-func (c *Operation) readEvidenceFile(path string) ([]byte, error) {
-	return c.readRegularFile(path, c.evidenceLimit())
+type Encoding uint8
+
+const (
+	Raw Encoding = iota
+	DER
+	Base64
+	PEM
+)
+
+type Input struct {
+	Data     []byte
+	Path     string
+	Encoding Encoding
 }
 
-func (c *Operation) readRegularFile(path string, limit int64) ([]byte, error) {
-	if err := c.ctx.Err(); err != nil {
-		return nil, err
-	}
-	// Check before Open to reject devices/pipes without waiting for a peer.
-	// Callers must keep file paths and contents unchanged during an operation.
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
+func (c *Operation) inputBytes(source Input, decodePEM bool) ([]byte, error) {
+	var err error
 
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: Java input file must be regular", ErrInvalidInput)
-	}
-
-	if info.Size() > limit {
-		return nil, fmt.Errorf("%w: file exceeds maximum input size", ErrInvalidInput)
-	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	info, err = f.Stat()
-	if err != nil {
-		return nil, err
-	}
-
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: Java input file must be regular", ErrInvalidInput)
-	}
-
-	return c.readInput(f, limit)
-}
-
-// readInput enforces the byte limit and cancellation while buffering, including
-// when a file grows during the read.
-func (c *Operation) readInput(input io.Reader, limit int64) ([]byte, error) {
-	if limit < 0 || limit > math.MaxInt32 {
-		return nil, fmt.Errorf("%w: invalid input limit", ErrInvalidInput)
-	}
-
-	reader := io.LimitReader(input, limit+1)
-
-	var buffer bytes.Buffer
-
-	var chunk [32 * 1024]byte
-
-	for {
-		if err := c.ctx.Err(); err != nil {
-			return nil, err
-		}
-
-		n, err := reader.Read(chunk[:])
-		if int64(buffer.Len())+int64(n) > limit {
-			return nil, fmt.Errorf("%w: file exceeds maximum input size", ErrInvalidInput)
-		}
-
-		_, _ = buffer.Write(chunk[:n])
-		if err == io.EOF {
-			return buffer.Bytes(), c.ctx.Err()
-		}
-
+	data := source.Data
+	if source.Path != "" {
+		data, err = c.readFile(source.Path)
 		if err != nil {
 			return nil, err
 		}
 	}
+
+	if source.Encoding == Base64 {
+		data, err = base64.StdEncoding.DecodeString(string(data))
+		if err != nil {
+			return nil, fmt.Errorf("%w: input base64: %w", ErrInvalidInput, err)
+		}
+	} else if source.Encoding == PEM && decodePEM {
+		data, err = decodeSinglePEM(data)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return data, nil
+}
+
+func decodeSinglePEM(data []byte) ([]byte, error) { return decodePEMBlock(data, "") }
+func decodePEMBlock(data []byte, kind string) ([]byte, error) {
+	result, err := peminput.Decode(data, kind)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+	}
+
+	return result, nil
+}
+
+func (c *Operation) readFile(path string) ([]byte, error) {
+	return c.readRegularFile(nil, path, fileinput.FieldLimit(c.cfg.MaxInputSize))
+}
+
+func (c *Operation) readEvidenceFile(path string) ([]byte, error) {
+	return c.readRegularFile(nil, path, c.evidenceLimit())
+}
+
+func (c *Operation) readRegularFile(root *os.Root, path string, limit int64) ([]byte, error) {
+	data, err := fileinput.File(c.ctx, root, path, limit, true)
+	if errors.Is(err, fileinput.ErrInvalid) {
+		return nil, errors.Join(ErrInvalidInput, err)
+	}
+
+	return data, err
 }

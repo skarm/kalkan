@@ -1,1 +1,5 @@
 testdata/** -text
+internal/javakalkan/worker/worker.jar binary
+internal/javakalkan/worker/src/**/*.java text eol=lf
+internal/javakalkan/worker/protocol.txt text eol=lf
+internal/javakalkan/wire_generated.go text eol=lf

@@ -7,25 +7,73 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strconv"
+	"unicode/utf8"
 )
 
-func (c *Operation) exchange(opcode int32, fields [][]byte) ([][]byte, error) {
-	if err := c.writeFrame(opcode, fields); err != nil {
+// Request fields are assembled by generated bindings from worker/protocol.txt.
+type request struct {
+	name                        string
+	opcode                      int32
+	outputs                     int
+	textMask                    uint16
+	secretMask                  uint16
+	replyTextMask, requiredMask uint16
+	fields                      [][]byte
+}
+
+func encodeBool(value bool) []byte {
+	if value {
+		return []byte("1")
+	}
+
+	return []byte("0")
+}
+
+func encodeNumber[T ~int](n T) []byte { return []byte(strconv.Itoa(int(n))) }
+func encodeInstant(n *int64) []byte {
+	if n == nil {
+		return nil
+	}
+
+	return []byte(strconv.FormatInt(*n, 10))
+}
+
+func (c *Operation) exchange(operation request) ([][]byte, error) {
+	if err := c.writeFrame(operation.opcode, operation.fields); err != nil {
 		return nil, err
 	}
 
 	for requests := 0; ; requests++ {
-		status, values, err := c.readFrame()
+		status, values, err := c.readFrame(operation.outputs)
 		if err != nil {
 			return nil, err
 		}
 
-		if status == 5 {
-			if requests >= 128 {
+		textMask := operation.replyTextMask
+		if status == wireFetchRequest {
+			textMask = wireFetchTextMask
+		} else if status != wireSuccess {
+			textMask = 1
+		}
+
+		for i, field := range values {
+			if textMask&(1<<i) != 0 && !utf8.Valid(field) {
+				return nil, errors.New("invalid UTF-8 in worker reply")
+			}
+
+			if status == wireSuccess && (operation.outputs < 0 || operation.requiredMask&(1<<i) != 0) && len(field) == 0 {
+				return nil, errors.New("empty required worker reply field")
+			}
+		}
+
+		if status == wireFetchRequest {
+			if requests >= wireMaxCallbacks {
 				return nil, errors.New("too many worker network requests")
 			}
 
-			body, fetchErr := c.fetch(string(values[0]), string(values[1]), values[2])
+			fetch := decodeFetch(values)
+			body, fetchErr := c.fetch(fetch.Method, fetch.URL, fetch.Body)
 
 			replyStatus := "ok"
 			if fetchErr != nil {
@@ -34,14 +82,14 @@ func (c *Operation) exchange(opcode int32, fields [][]byte) ([][]byte, error) {
 				body = []byte("revocation retrieval failed: " + safeFetchError(fetchErr))
 			}
 
-			if err := c.writeFrame(100, [][]byte{[]byte(replyStatus), body}); err != nil {
+			if err := c.writeFrame(wireFetchResponse, (wireFetchReply{Status: replyStatus, Body: body}).encode()); err != nil {
 				return nil, err
 			}
 
 			continue
 		}
 
-		if status != 0 {
+		if status != wireSuccess {
 			return nil, &Error{Code: status, Message: string(values[0])}
 		}
 
@@ -50,7 +98,7 @@ func (c *Operation) exchange(opcode int32, fields [][]byte) ([][]byte, error) {
 }
 
 func (c *Client) writeFrame(opcode int32, fields [][]byte) error {
-	if len(fields) > 16 {
+	if len(fields) > wireMaxRequestFields {
 		return errors.New("invalid request field count")
 	}
 
@@ -82,12 +130,12 @@ func (c *Client) writeFrame(opcode int32, fields [][]byte) error {
 	return writer.Flush()
 }
 
-func (c *Client) readFrame() (int32, [][]byte, error) {
+func (c *Client) readFrame(outputs int) (int32, [][]byte, error) {
 	readInt := func() (int32, error) { var v int32; err := binary.Read(c.reader, binary.BigEndian, &v); return v, err }
 
 	status, err := readInt()
 	if err != nil {
-		return 0, nil, fmt.Errorf("read worker response (requires a compatible provider and JDK 17+): %w", err)
+		return 0, nil, fmt.Errorf("read worker response (requires a compatible provider and Java 17+): %w", err)
 	}
 
 	count, err := readInt()
@@ -95,8 +143,21 @@ func (c *Client) readFrame() (int32, [][]byte, error) {
 		return 0, nil, err
 	}
 
-	if status < 0 || status > 5 || count < 0 || count > 3 || (status > 0 && status < 5 && count != 1) || (status == 5 && count != 3) {
-		return 0, nil, errors.New("invalid worker response header")
+	switch status {
+	case wireSuccess:
+		if count < 0 || count > wireMaxCertificates || outputs >= 0 && int(count) != outputs || outputs < 0 && count == 0 {
+			return 0, nil, errors.New("invalid worker response count")
+		}
+	case wireFetchRequest:
+		if count != wireFetchFields {
+			return 0, nil, errors.New("invalid callback count")
+		}
+	case wireInvalidArgument, wireUnsupported, wireCryptoError, wireOutputLimit:
+		if count != 1 {
+			return 0, nil, errors.New("invalid error field count")
+		}
+	default:
+		return 0, nil, errors.New("invalid worker status")
 	}
 
 	values := make([][]byte, int(count))
@@ -106,13 +167,13 @@ func (c *Client) readFrame() (int32, [][]byte, error) {
 			return 0, nil, err
 		}
 
-		limit := max(c.cfg.MaxOutputSize, 8192)
-		if status != 0 {
-			limit = 8192
+		limit := max(c.cfg.MaxOutputSize, wireMaxText)
+		if status != wireSuccess {
+			limit = wireMaxText
 		}
 
-		if status == 5 && i == 2 {
-			limit = 64 * 1024
+		if status == wireFetchRequest && i == wireFetchBodyIndex {
+			limit = wireMaxFetchBody
 		}
 
 		if size < 0 || int64(size) > int64(limit) {

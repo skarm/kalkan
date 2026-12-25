@@ -9,10 +9,12 @@ import (
 	"errors"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -44,6 +46,15 @@ func TestJavaHistoricalCertificateValidation(t *testing.T) {
 	if _, err := client.ValidateCertificate(t.Context(), req); err != nil {
 		t.Fatalf("explicit current date skip: %v", err)
 	}
+	req.CheckTime = time.Unix(0, 0)
+	if _, err := client.ValidateCertificate(t.Context(), req); err == nil {
+		t.Fatal("explicit Unix epoch was interpreted as an omitted validation time")
+	}
+	req.Mode = kalkan.CertificateValidationOCSP
+	if _, err := client.ValidateCertificate(t.Context(), req); !errors.Is(err, kalkan.ErrJavaUnsupported) {
+		t.Fatalf("historical OCSP at Unix epoch = %v, want unsupported", err)
+	}
+	req.Mode = kalkan.CertificateValidationNone
 	req.CheckTime = identity.cert.NotBefore.Add(-time.Hour)
 	if _, err := client.ValidateCertificate(t.Context(), req); err == nil {
 		t.Fatal("SkipCertificateTimeCheck bypassed the explicit CheckTime")
@@ -204,6 +215,21 @@ func TestJavaCMSOCSPValidation(t *testing.T) {
 		})
 	}
 
+	t.Run("each certificate below the anchor exactly once", func(t *testing.T) {
+		fault.Store("good")
+		for _, check := range []kalkan.CertificateTimeCheck{kalkan.DefaultCertificateTimeCheck, kalkan.SkipCertificateTimeCheck} {
+			for _, tc := range []struct {
+				id   javaValidationIdentity
+				want int32
+			}{{pki.root, 0}, {pki.intermediate, 1}, {pki.leaf, 2}} {
+				before := requests.Load()
+				_, err := client.ValidateCertificate(t.Context(), kalkan.ValidateCertificateRequest{Mode: kalkan.CertificateValidationOCSP, Certificate: kalkan.DER(tc.id.cert.Raw), CertificateTimeCheck: check})
+				if got := requests.Load() - before; err != nil || got != tc.want {
+					t.Fatalf("%v skip=%v got %d checks, want %d: %v", tc.id.cert.Subject, check, got, tc.want, err)
+				}
+			}
+		}
+	})
 	t.Run("standalone certificate and response", func(t *testing.T) {
 		fault.Store("good")
 		req := kalkan.ValidateCertificateRequest{
@@ -400,5 +426,142 @@ func TestJavaExplicitCRLSourceKeepsScopePolicy(t *testing.T) {
 	_, err := client.ValidateCertificate(t.Context(), kalkan.ValidateCertificateRequest{Certificate: kalkan.DER(leaf.cert.Raw), Mode: kalkan.CertificateValidationCRL, RevocationSource: javaIntegrationFile(t, "full.crl", bundle)})
 	if !errors.Is(err, kalkan.ErrJavaUnsupported) {
 		t.Fatalf("explicit source changed unsupported CRL-scope policy: %v", err)
+	}
+}
+
+func TestJavaCRLConflictsIndependentOfOrder(t *testing.T) {
+	requireJavaValidationProvider(t)
+	p := newJavaValidationPKI(t, "http://unused.invalid")
+	c := openJavaIntegrationClient(t, p.trust(t)...)
+	upd, next := p.now.Add(-4*time.Minute), p.now.Add(time.Hour)
+	root := javaValidationNumberedCRL(t, p.root, 1, upd, next, nil)
+	lists := map[rune][]byte{
+		'a': javaValidationNumberedCRL(t, p.intermediate, 1, upd, next, nil),
+		'b': javaValidationNumberedCRL(t, p.intermediate, 1, upd.Add(time.Minute), next, nil),
+		'c': javaValidationNumberedCRL(t, p.intermediate, 2, upd.Add(2*time.Minute), next, nil),
+	}
+	invalid := append([]byte{0x30, 3, 2, 1, 1}, root...)
+	req := kalkan.ValidateCertificateRequest{Mode: kalkan.CertificateValidationCRL, Certificate: kalkan.DER(p.leaf.cert.Raw), RevocationSource: javaIntegrationFile(t, "bad.der", invalid)}
+	if _, err := c.ValidateCertificate(t.Context(), req); !errors.Is(err, kalkan.ErrInvalidInput) {
+		t.Fatalf("invalid local CRL: %v", err)
+	}
+
+	for _, order := range []string{"abc", "acb", "bac", "bca", "cab", "cba", "ab", "ba", "ac", "ca", "aac", "cac"} {
+		for _, format := range []string{"der", "pem", "directory"} {
+			t.Run(order+"/"+format, func(t *testing.T) {
+				var bundle []byte
+				dir := t.TempDir()
+				for i, key := range order + "r" {
+					data := lists[key]
+					if key == 'r' {
+						data = root
+					}
+					switch format {
+					case "pem":
+						bundle = append(bundle, pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: data})...)
+					case "der":
+						bundle = append(bundle, data...)
+					case "directory":
+						if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(i)+".der"), data, 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				source := dir
+				if format != "directory" {
+					source = javaIntegrationFile(t, "full."+format, bundle)
+				}
+				req := kalkan.ValidateCertificateRequest{Mode: kalkan.CertificateValidationCRL, Certificate: kalkan.DER(p.leaf.cert.Raw), RevocationSource: source}
+				_, err := c.ValidateCertificate(t.Context(), req)
+				if strings.Contains(order, "b") {
+					if err == nil || !strings.Contains(err.Error(), "conflicting numbers") {
+						t.Fatalf("expected CRL conflict, got %v", err)
+					}
+					req.Mode, req.RevocationSource = kalkan.CertificateValidationNone, ""
+					if _, err := c.ValidateCertificate(t.Context(), req); err != nil {
+						t.Fatal(err)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
+
+func TestJavaDirectTrustAnchor(t *testing.T) {
+	requireJavaValidationProvider(t)
+	p := newJavaValidationPKI(t, "http://unused.invalid")
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { calls.Add(1); w.WriteHeader(404) }))
+	defer srv.Close()
+	for _, anchor := range []javaValidationIdentity{p.root, p.intermediate} {
+		c := openJavaIntegrationClient(t, kalkan.WithTrustedCertificate(kalkan.TrustedCertificate{Path: javaIntegrationFile(t, "ca.der", anchor.cert.Raw), Type: kalkan.CertificateCA}))
+		for _, check := range []kalkan.CertificateTimeCheck{kalkan.DefaultCertificateTimeCheck, kalkan.SkipCertificateTimeCheck} {
+			for _, req := range []kalkan.ValidateCertificateRequest{{Mode: kalkan.CertificateValidationNone}, {Mode: kalkan.CertificateValidationCRL, RevocationSource: srv.URL}, {Mode: kalkan.CertificateValidationOCSP, RevocationSource: srv.URL}, {Mode: kalkan.CertificateValidationOCSP, RevocationSource: srv.URL, ReturnOCSPResponse: true}} {
+				req.Certificate = kalkan.DER(anchor.cert.Raw)
+				req.CertificateTimeCheck = check
+				result, err := c.ValidateCertificate(t.Context(), req)
+				if req.ReturnOCSPResponse {
+					if result != nil || !errors.Is(err, kalkan.ErrInvalidInput) {
+						t.Errorf("anchor evidence: %v %v", result, err)
+					}
+				} else if err != nil || result == nil || len(result.OCSPResponse) != 0 {
+					t.Errorf("%s mode=%v time=%v: %v", anchor.cert.Subject, req.Mode, check, err)
+				}
+			}
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("anchor triggered %d requests", calls.Load())
+	}
+}
+
+func TestJavaPublicProxy(t *testing.T) {
+	requireJavaValidationProvider(t)
+	var direct, proxied atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		direct.Add(1)
+		if r.Header.Get("Proxy-Authorization") != "" {
+			t.Error("proxy credentials sent directly")
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer origin.Close()
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		if r.URL.String() != origin.URL+"/ocsp" || r.Header.Get("Proxy-Authorization") != "Basic dXNlcjpwYXNz" {
+			t.Error("incorrect proxy destination or credentials")
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer proxy.Close()
+	host, port, err := net.SplitHostPort(proxy.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pki := newJavaValidationPKI(t, origin.URL)
+	cfg := kalkan.Proxy{Enabled: true, Address: " " + host + " ", Port: " " + port + " ", User: "user", Password: "pass"}
+	client := openJavaIntegrationClient(t, append(pki.trust(t), kalkan.WithProxy(cfg))...)
+	validate := func() {
+		t.Helper()
+		_, err := client.ValidateCertificate(t.Context(), kalkan.ValidateCertificateRequest{
+			Certificate: kalkan.DER(pki.leaf.cert.Raw), Mode: kalkan.CertificateValidationOCSP, RevocationSource: origin.URL + "/ocsp",
+		})
+		if err == nil {
+			t.Fatal("unexpected success with unavailable responder")
+		}
+	}
+	validate()
+	before := proxied.Load()
+	if before == 0 || direct.Load() != 0 {
+		t.Fatal("WithProxy did not route through the proxy")
+	}
+	if err := client.SetProxy(t.Context(), kalkan.Proxy{}); err != nil {
+		t.Fatal(err)
+	}
+	validate()
+	if proxied.Load() != before || direct.Load() == 0 {
+		t.Fatal("SetProxy did not restore direct routing")
 	}
 }

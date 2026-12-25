@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/skarm/kalkan"
+	"github.com/skarm/kalkan/ckalkan"
 )
 
 func TestJavaCertificateProperties(t *testing.T) {
@@ -219,5 +220,55 @@ func TestJavaChainFailureIdentifiesCertificatePurpose(t *testing.T) {
 				t.Fatalf("validation with the correct root: %v", err)
 			}
 		})
+	}
+}
+
+func TestJavaCertificateIdentifiersUseWholeAttributes(t *testing.T) {
+	requireJavaValidationProvider(t)
+	pki := newJavaValidationPKI(t, "http://unused.invalid")
+	client := openJavaIntegrationClient(t)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(15),
+		Subject:      pkix.Name{OrganizationalUnit: []string{"Sales, BIN123456789012"}, SerialNumber: "Reference; IIN123456789012"},
+		NotBefore:    pki.now.Add(-time.Hour), NotAfter: pki.now.Add(time.Hour),
+	}
+	identity := javaValidationIssue(t, template, pki.intermediate)
+	info, err := client.X509CertificateGetInfo(t.Context(), identity.cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.BIN != "" || info.IIN != "" || info.SubjectType != kalkan.CertificateSubjectUnknown {
+		t.Fatalf("inferred identity from embedded text: %+v", info)
+	}
+}
+
+func TestJavaSubjectWhitespaceAndLimits(t *testing.T) {
+	requireJavaValidationProvider(t)
+	pki := newJavaValidationPKI(t, "http://unused.invalid")
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(16),
+		Subject:      pkix.Name{Country: []string{"KZ"}, Organization: []string{" Alpha "}, SerialNumber: " IIN123456789012 "},
+		NotBefore:    pki.now.Add(-time.Hour), NotAfter: pki.now.Add(time.Hour),
+	}
+	cert := javaValidationIssue(t, template, pki.intermediate).cert
+	client := openJavaIntegrationClient(t)
+	info, err := client.X509CertificateGetInfo(t.Context(), cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.SubjectOrganization != "Alpha" || info.SubjectSerialNumber != "IIN123456789012" ||
+		info.IIN != "123456789012" || info.SubjectType != kalkan.CertificateSubjectPerson {
+		t.Errorf("organization=%q serial=%q IIN=%q type=%q", info.SubjectOrganization, info.SubjectSerialNumber, info.IIN, info.SubjectType)
+	}
+	for _, limit := range []int{3, 4} {
+		limited := openJavaIntegrationClient(t, kalkan.WithMaxOutputBufferSize(limit))
+		got, err := limited.X509CertificateGetInfoFields(t.Context(), cert, kalkan.CertificateInfoSubjectCountry)
+		if limit == len("C=KZ") {
+			if err != nil || got.SubjectCountry != "KZ" {
+				t.Errorf("exact limit: %v, %v", got, err)
+			}
+		} else if e, ok := errors.AsType[*ckalkan.OutputBufferLimitError](err); !ok || e.Requested != 4 || e.Limit != 3 {
+			t.Errorf("expected limit error for C=KZ, got %v", err)
+		}
 	}
 }

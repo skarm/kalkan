@@ -1,20 +1,17 @@
 package kalkan.worker;
 
-import static kalkan.worker.Arguments.utf8;
 import static kalkan.worker.CryptoSupport.EMPTY;
 import static kalkan.worker.CryptoSupport.PROVIDER;
 
 import kz.gov.pki.kalkan.x509.ExtendedPKIXBuilderParameters;
 
-import java.io.ByteArrayInputStream;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
+import java.security.cert.CRLException;
 import java.security.cert.CertPathBuilder;
 import java.security.cert.CertPathBuilderException;
 import java.security.cert.CertStore;
-import java.security.cert.Certificate;
 import java.security.cert.CertificateExpiredException;
-import java.security.cert.CertificateFactory;
 import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.CollectionCertStoreParameters;
 import java.security.cert.PKIXBuilderParameters;
@@ -36,10 +33,6 @@ import java.util.Set;
 
 /** Owns trusted certificates, PKIX paths and the session's explicit revocation policy. */
 final class CertificateValidation {
-    private static final int AUTO_ROLE = 0;
-    private static final int ROOT_ROLE = 0x201;
-    private static final int INTERMEDIATE_ROLE = 0x202;
-    private static final int USER_ROLE = 0x204;
 
     record Request(
             byte[] encoded,
@@ -54,13 +47,13 @@ final class CertificateValidation {
             String mode, String source, List<X509CRL> localCRLs, Date checkTime) {
         static RevocationPolicy create(String mode, String source, byte[] crls, Date checkTime)
                 throws Exception {
-            if (!mode.equals("ocsp") && !mode.equals("crl") && !mode.equals("none")) {
+            if (!mode.equals(Wire.REVOCATION_MODE_OCSP) && !mode.equals(Wire.REVOCATION_MODE_CRL) && !mode.equals(Wire.REVOCATION_MODE_NONE)) {
                 throw new Failure(Failure.INVALID_ARGUMENT, "Unknown revocation mode");
             }
-            if (!mode.equals("crl") && crls.length != 0) {
+            if (!mode.equals(Wire.REVOCATION_MODE_CRL) && crls.length != 0) {
                 throw new Failure(Failure.INVALID_ARGUMENT, "Local CRLs require CRL mode");
             }
-            if (mode.equals("none") && !source.isEmpty()) {
+            if (mode.equals(Wire.REVOCATION_MODE_NONE) && !source.isEmpty()) {
                 throw new Failure(
                         Failure.INVALID_ARGUMENT, "Disabled revocation cannot have a source");
             }
@@ -68,9 +61,13 @@ final class CertificateValidation {
                 throw new Failure(
                         Failure.INVALID_ARGUMENT, "Choose either a CRL URL or local CRLs");
             }
-            List<X509CRL> parsed =
-                    crls.length == 0 ? Collections.emptyList() : CrlValidation.parse(crls);
-            return new RevocationPolicy(mode, source, parsed, checkTime);
+            try {
+                List<X509CRL> parsed =
+                        crls.length == 0 ? Collections.emptyList() : CrlValidation.parse(crls);
+                return new RevocationPolicy(mode, source, parsed, checkTime);
+            } catch (CRLException error) {
+                throw new Failure(Failure.INVALID_ARGUMENT, "Invalid local X.509 CRL");
+            }
         }
     }
 
@@ -81,7 +78,7 @@ final class CertificateValidation {
     private final Set<X509Certificate> certificates = new LinkedHashSet<>();
     private final Map<String, byte[]> verifiedRevocation = new HashMap<>();
     private RevocationPolicy revocation =
-            new RevocationPolicy("ocsp", "", Collections.emptyList(), null);
+            new RevocationPolicy(Wire.REVOCATION_MODE_OCSP, "", Collections.emptyList(), null);
 
     CertificateValidation(KeyStoreState keys, EvidenceFetcher fetcher) {
         this.keys = keys;
@@ -102,12 +99,6 @@ final class CertificateValidation {
         verifiedRevocation.clear();
     }
 
-    void clear() {
-        roots.clear();
-        certificates.clear();
-        verifiedRevocation.clear();
-    }
-
     List<X509Certificate> availableCertificates() throws Exception {
         Set<X509Certificate> result = new LinkedHashSet<>(certificates);
         result.addAll(roots);
@@ -116,49 +107,37 @@ final class CertificateValidation {
     }
 
     void loadTrust(byte[] encoded, int role) throws Exception {
-        if (role != AUTO_ROLE
-                && role != ROOT_ROLE
-                && role != INTERMEDIATE_ROLE
-                && role != USER_ROLE) {
+        if (role != Wire.TRUST_ROLE_AUTO
+                && role != Wire.TRUST_ROLE_ROOT
+                && role != Wire.TRUST_ROLE_INTERMEDIATE
+                && role != Wire.TRUST_ROLE_USER) {
             throw new Failure(Failure.INVALID_ARGUMENT, "Unsupported certificate role");
         }
-        X509Certificate certificate = parseCertificate(encoded);
-        int resolvedRole = role == AUTO_ROLE ? detectRole(certificate) : role;
-        if (resolvedRole == ROOT_ROLE || resolvedRole == INTERMEDIATE_ROLE) {
+        X509Certificate certificate = CertificateParser.parse(encoded);
+        int resolvedRole = role == Wire.TRUST_ROLE_AUTO ? detectRole(certificate) : role;
+        if (resolvedRole == Wire.TRUST_ROLE_ROOT || resolvedRole == Wire.TRUST_ROLE_INTERMEDIATE) {
             requireCertificateAuthority(certificate);
         }
-        if (resolvedRole == ROOT_ROLE) {
+        if (resolvedRole == Wire.TRUST_ROLE_ROOT) {
             roots.add(certificate);
         } else {
             certificates.add(certificate);
         }
     }
 
-    private static X509Certificate parseCertificate(byte[] encoded) throws Exception {
-        ByteArrayInputStream input = new ByteArrayInputStream(encoded);
-        X509Certificate certificate =
-                (X509Certificate)
-                        CertificateFactory.getInstance("X.509", PROVIDER)
-                                .generateCertificate(input);
-        if (input.available() != 0) {
-            throw new Failure(Failure.INVALID_ARGUMENT, "Certificate input has trailing data");
-        }
-        return certificate;
-    }
-
     private static int detectRole(X509Certificate certificate) throws Exception {
         if (certificate.getBasicConstraints() < 0) {
-            return USER_ROLE;
+            return Wire.TRUST_ROLE_USER;
         }
         if (certificate.getIssuerX500Principal().equals(certificate.getSubjectX500Principal())) {
             try {
                 certificate.verify(certificate.getPublicKey(), PROVIDER);
-                return ROOT_ROLE;
+                return Wire.TRUST_ROLE_ROOT;
             } catch (GeneralSecurityException ignored) {
                 // A self-issued certificate is a root only if its self-signature verifies.
             }
         }
-        return INTERMEDIATE_ROLE;
+        return Wire.TRUST_ROLE_INTERMEDIATE;
     }
 
     private static void requireCertificateAuthority(X509Certificate certificate) throws Failure {
@@ -179,7 +158,7 @@ final class CertificateValidation {
     }
 
     String revocationDiagnostic() {
-        if (revocation.mode().equals("none")) {
+        if (revocation.mode().equals(Wire.REVOCATION_MODE_NONE)) {
             return "explicitly disabled";
         }
         return revocation.mode()
@@ -189,12 +168,12 @@ final class CertificateValidation {
     }
 
     byte[][] validateCertificate(Request request) throws Exception {
-        if (request.checkTime() != null && request.revocationMode().equals("ocsp")) {
+        if (request.checkTime() != null && request.revocationMode().equals(Wire.REVOCATION_MODE_OCSP)) {
             throw new Failure(
                     Failure.UNSUPPORTED,
                     "Historical OCSP validation requires archived evidence and is unsupported");
         }
-        if (request.returnOCSP() && !request.revocationMode().equals("ocsp")) {
+        if (request.returnOCSP() && !request.revocationMode().equals(Wire.REVOCATION_MODE_OCSP)) {
             throw new Failure(Failure.INVALID_ARGUMENT, "OCSP response output requires OCSP mode");
         }
 
@@ -213,7 +192,7 @@ final class CertificateValidation {
     }
 
     private byte[][] validateWithPolicy(Request request) throws Exception {
-        X509Certificate certificate = parseCertificate(request.encoded());
+        X509Certificate certificate = CertificateParser.parse(request.encoded());
         // An explicit CheckTime takes precedence over SkipCertificateTimeCheck.
         boolean skipTime = request.skipTime() && request.checkTime() == null;
         Date validationTime = request.checkTime() == null ? new Date() : request.checkTime();
@@ -222,29 +201,32 @@ final class CertificateValidation {
         }
         List<X509Certificate> pool = availableCertificates();
         pool.add(certificate);
-        List<X509Certificate> chain =
+        ValidatedChain chain =
                 validateChain(certificate, pool, skipTime, validationTime, "Certificate");
         byte[] leafOCSP = checkRevocation(chain);
+        if (request.returnOCSP() && leafOCSP.length == 0) {
+            throw new Failure(Failure.INVALID_ARGUMENT, "No OCSP evidence for a trust anchor");
+        }
         String diagnostic =
                 "Certificate validation - OK; trust chain=OK; certificate time="
                         + (skipTime ? "skipped" : "checked")
                         + "; revocation="
-                        + revocationDiagnostic();
-        return new byte[][] {utf8(diagnostic), request.returnOCSP() ? leafOCSP : EMPTY};
+                        + (chain.certificates().isEmpty() ? "not applicable (trust anchor)" : revocationDiagnostic());
+        return new Wire.ValidateCertificateReply(diagnostic, request.returnOCSP() ? leafOCSP : EMPTY).encode();
     }
 
-    byte[] checkRevocation(List<X509Certificate> chain) throws Exception {
+    byte[] checkRevocation(ValidatedChain chain) throws Exception {
         byte[] leafOCSP = EMPTY;
-        if (revocation.mode().equals("none")) {
+        if (revocation.mode().equals(Wire.REVOCATION_MODE_NONE)) {
             return leafOCSP;
         }
-        for (int index = 0; index + 1 < chain.size(); index++) {
-            X509Certificate certificate = chain.get(index);
-            X509Certificate issuer = chain.get(index + 1);
+        for (int index = 0; index < chain.certificates().size(); index++) {
+            X509Certificate certificate = chain.certificates().get(index);
+            X509Certificate issuer = chain.issuer(index);
             String key = fingerprint(certificate) + ":" + fingerprint(issuer);
             byte[] result = verifiedRevocation.get(key);
             if (result == null) {
-                if (revocation.mode().equals("ocsp")) {
+                if (revocation.mode().equals(Wire.REVOCATION_MODE_OCSP)) {
                     result = ocsp.check(certificate, issuer, chain, revocation.source());
                 } else {
                     crl.check(
@@ -269,7 +251,7 @@ final class CertificateValidation {
         return Base64.getEncoder().encodeToString(digest);
     }
 
-    List<X509Certificate> validateChain(
+    ValidatedChain validateChain(
             X509Certificate signer,
             List<X509Certificate> available,
             boolean skipTime,
@@ -277,13 +259,18 @@ final class CertificateValidation {
             String purpose)
             throws Exception {
         Set<TrustAnchor> anchors = trustAnchors(skipTime, validationTime);
+        for (TrustAnchor anchor : anchors) {
+            if (anchor.getTrustedCert().equals(signer)) {
+                return new ValidatedChain(List.of(), anchor.getTrustedCert());
+            }
+        }
         ExtendedPKIXBuilderParameters parameters =
                 pathParameters(signer, available, anchors, skipTime, validationTime);
         try {
             PKIXCertPathBuilderResult result =
                     (PKIXCertPathBuilderResult)
                             CertPathBuilder.getInstance("PKIX", PROVIDER).build(parameters);
-            return certificatesInChain(result);
+            return ValidatedChain.from(result);
         } catch (CertPathBuilderException exception) {
             throw new Failure(
                     Failure.CRYPTO_ERROR, purpose + " does not chain to a loaded trusted CA");
@@ -337,18 +324,5 @@ final class CertificateValidation {
                 (ExtendedPKIXBuilderParameters) ExtendedPKIXBuilderParameters.getInstance(base);
         parameters.setAdditionalLocationsEnabled(false);
         return parameters;
-    }
-
-    private static List<X509Certificate> certificatesInChain(PKIXCertPathBuilderResult result) {
-        List<X509Certificate> chain = new ArrayList<>();
-        for (Certificate value : result.getCertPath().getCertificates()) {
-            X509Certificate certificate = (X509Certificate) value;
-            chain.add(
-                    certificate instanceof CertificateWithoutTimeCheck wrapper
-                            ? wrapper.unwrap()
-                            : certificate);
-        }
-        chain.add(result.getTrustAnchor().getTrustedCert());
-        return chain;
     }
 }

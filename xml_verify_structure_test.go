@@ -355,9 +355,9 @@ func TestValidateXMLVerificationStructureAcceptsProjectWSSETransformChain(t *tes
 	if err != nil {
 		t.Fatalf("read WS-Security example: %v", err)
 	}
-	// The legacy example uses the non-standard label "UTF8". Normalize only the
-	// declaration so this test exercises its unchanged XML Signature structure.
-	document = bytes.Replace(document, []byte(`encoding="UTF8"`), []byte(`encoding="UTF-8"`), 1)
+	if err := validateXMLStructure(document, "TheBody", false); err != nil {
+		t.Fatalf("project WSSE signing input rejected: %v", err)
+	}
 
 	if err := validateXMLVerificationStructure(document, "TheBody"); err != nil {
 		t.Fatalf("project WS-Security transform chain rejected: %v", err)
@@ -460,7 +460,8 @@ func TestVerifyXMLRejectsNestedSignedInfo(t *testing.T) {
 	}
 
 	unsigned := []byte(`<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"><soap:Header/><soap:Body wsu:Id="TheBody"><payload Id="Other">authentic content</payload></soap:Body></soap:Envelope>`)
-	signed, err := client.SignXML(ctx, SignXMLRequest{
+	// Build the foreign XMLDSig fixture directly. Public SignXML rejects SOAP.
+	signed, err := client.session.SignXML(ctx, SignXMLRequest{
 		XML:                  Bytes(unsigned),
 		SignNodeID:           "Other",
 		Canonicalization:     XMLCanonicalizationInclusive,
@@ -469,16 +470,16 @@ func TestVerifyXMLRejectsNestedSignedInfo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SignXML(#Other) failed: %v", err)
 	}
-	if !bytes.Contains(signed.XML, []byte(`URI="#Other"`)) {
+	if !bytes.Contains(signed, []byte(`URI="#Other"`)) {
 		t.Fatal(`SignXML output does not reference #Other`)
 	}
 
 	decoy := []byte(`<ds:Object xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:SignedInfo><ds:Reference URI="#TheBody"/></ds:SignedInfo></ds:Object>`)
 	signatureEnd := []byte(`</ds:Signature>`)
-	if bytes.Count(signed.XML, signatureEnd) != 1 {
+	if bytes.Count(signed, signatureEnd) != 1 {
 		t.Fatalf("SignXML output does not contain one %s closing tag", signatureEnd)
 	}
-	wrappingDocument := bytes.Replace(signed.XML, signatureEnd, append(decoy, signatureEnd...), 1)
+	wrappingDocument := bytes.Replace(signed, signatureEnd, append(decoy, signatureEnd...), 1)
 
 	_, err = client.VerifyXML(ctx, VerifyXMLRequest{
 		XML:                  Bytes(wrappingDocument),

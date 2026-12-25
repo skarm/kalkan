@@ -16,6 +16,8 @@ Keep these boundaries:
   setup; `pki_helpers_test.go` generates independent verification fixtures.
   Regressions join their feature file instead of accumulating `review` or
   `extended` files.
+- `internal/fileinput` tests bounded reads and cancellation independently of
+  the adapters. The Java tests check how file errors map to adapter errors.
 - `internal/testfixture`: SDK asset discovery and independent CMS ASN.1 helpers
   shared by the native and Java test layers. Client setup stays in each suite.
 - `ckalkan`: native status conversion, buffer growth, output contracts, and
@@ -114,8 +116,8 @@ See [Contributing](CONTRIBUTING.md#run-the-checks) for the environment settings.
 Java `*_sdk_test.go` tests in `internal/javakalkan` run when
 `KALKANCRYPT_JAVA_PROVIDER` points to
 `knca_provider_jce_kalkan-0.7.5.jar`. Set `KALKANCRYPT_JAVA_EXECUTABLE` to the Java
-executable if it is not on `PATH`; a JDK is required because the worker is launched
-from embedded Java source. For example, with the private SDK checkout beside this
+executable if it is not on `PATH`. The SDK tests use a JDK for Java test fixtures.
+Applications only need a Java 17+ runtime. For example, with the private SDK checkout beside this
 repository:
 
 ```sh
@@ -140,6 +142,11 @@ The private SDK repository must contain these files under `java/`:
 - `kalkancrypt-xmldsig-0.5.jar`: Kalkan XMLDSig algorithm adapter.
 - `xmlsec-3.0.6.jar`: Apache Santuario XML signature implementation.
 - `slf4j-api-2.0.9.jar`: Santuario logging API dependency.
+
+The Linux Java 26 job first rebuilds the embedded worker with a separate
+Temurin 17.0.14+7 compiler and `--release 17`. It checks `git diff` for changes in
+the bindings, JAR and digest. `KALKANCRYPT_JAVA_EXECUTABLE` continues to
+point at the Java 26 runtime for integration tests.
 
 The Java CI matrix runs on macOS and Linux with JDK 17 and 26; Linux/JDK 26 also
 runs the race detector. These jobs check out `skarm/kcsdk` into `.local/kcsdk`

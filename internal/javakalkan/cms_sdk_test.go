@@ -48,7 +48,13 @@ func TestJavaVerifyCMSFileWithAttachedPayloadAboveOutputLimit(t *testing.T) {
 func TestJavaCMSAppendSigner(t *testing.T) {
 	requireJavaValidationProvider(t)
 	pki := newJavaValidationPKI(t, "http://unused.invalid")
-	client := openJavaIntegrationClient(t, pki.trust(t)...)
+	extractions := 0
+	observer := kalkan.WithObserver(func(_ context.Context, o kalkan.OperationObservation) {
+		if o.Operation == "GetCertFromCMS" {
+			extractions++
+		}
+	})
+	client := openJavaIntegrationClient(t, append(pki.trust(t), observer)...)
 	secondTemplate := *pki.leaf.cert
 	secondTemplate.SerialNumber = big.NewInt(10)
 	secondTemplate.Subject.CommonName = "Second CMS signer"
@@ -65,6 +71,9 @@ func TestJavaCMSAppendSigner(t *testing.T) {
 			if _, err := asn1.Unmarshal(original, &before); err != nil {
 				t.Fatal(err)
 			}
+			crl := pki.crl(t, pki.intermediate, "good")
+			before.Content.CRLs = asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 1, IsCompound: true, Bytes: crl}
+			original = javaValidationASN1(t, before)
 			if detached {
 				before.Content.ContentInfo = asn1.RawValue{FullBytes: javaValidationASN1(t, struct{ Type asn1.ObjectIdentifier }{javaOIDData})}
 				original = javaValidationASN1(t, before)
@@ -97,7 +106,7 @@ func TestJavaCMSAppendSigner(t *testing.T) {
 						retained = true
 					}
 				}
-				if !retained || !bytes.Equal(before.Content.ContentInfo.FullBytes, after.Content.ContentInfo.FullBytes) ||
+				if !retained || !bytes.Equal(after.Content.CRLs.Bytes, crl) || !bytes.Equal(before.Content.ContentInfo.FullBytes, after.Content.ContentInfo.FullBytes) ||
 					!bytes.Contains(after.Content.Certificates.Bytes, pki.leaf.cert.Raw) || !bytes.Contains(after.Content.Certificates.Bytes, second.cert.Raw) {
 					t.Fatal("append did not preserve original content, signer or certificate")
 				}
@@ -110,6 +119,11 @@ func TestJavaCMSAppendSigner(t *testing.T) {
 				}
 			}
 			verifyAppend(t, appended)
+			beforeCalls := extractions
+			certs, err := client.GetCertFromCMS(t.Context(), kalkan.DER(appended))
+			if err != nil || len(certs) != 2 || extractions-beforeCalls != 1 {
+				t.Fatalf("bulk extraction returned %d certificates in %d calls: %v", len(certs), extractions-beforeCalls, err)
+			}
 			for _, encoding := range []struct {
 				name   string
 				format kalkan.Encoding
@@ -142,6 +156,9 @@ func TestJavaCMSAppendSigner(t *testing.T) {
 			}
 			if _, err := appendCMS(kalkan.Bytes([]byte("different payload")), original); err == nil {
 				t.Fatal("append signed data inconsistent with existing CMS")
+			}
+			if _, err := client.SignCMS(t.Context(), kalkan.SignCMSRequest{Data: kalkan.Bytes(payload), ExistingSignature: kalkan.DER(original), Detached: !detached}); !errors.Is(err, kalkan.ErrInvalidInput) {
+				t.Fatalf("inconsistent mode: %v", err)
 			}
 			before.Content.SignerInfos[0].Signature[0] ^= 1
 			if _, err := appendCMS(kalkan.Bytes(payload), javaValidationASN1(t, before)); err == nil {
@@ -224,6 +241,10 @@ func TestJavaCMS(t *testing.T) {
 						wantPayload = nil
 					}
 					javaIntegrationVerify(t, client, request, wantPayload)
+					extracted, err := client.GetCertFromCMS(ctx, request.Signature)
+					if err != nil || len(extracted) != 1 || !bytes.Equal(extracted[0].Raw, certificates[0]) {
+						t.Fatalf("extracted signer differs from signed CMS: %v", err)
+					}
 
 					bad := request
 					if detached {
@@ -477,5 +498,67 @@ func TestJavaCMSMessageDigestType(t *testing.T) {
 		if _, err := client.VerifyCMS(t.Context(), kalkan.VerifyCMSRequest{Signature: kalkan.DER(javaValidationASN1(t, envelope)), SignerID: 1}); err == nil {
 			t.Errorf("accepted payload substitution with messageDigest value of ASN.1 type %T", incorrect)
 		}
+	}
+}
+
+func TestJavaCMSParseErrors(t *testing.T) {
+	requireJavaValidationProvider(t)
+	c := openJavaIntegrationClient(t)
+	loadJavaIntegrationKeyStore(t, c, loadFixtureAssets(t))
+	ctx := t.Context()
+	key, err := c.X509ExportCertificateFromStore(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(op string, empty bool, err error) {
+		t.Helper()
+		if !empty || !errors.Is(err, kalkan.ErrInvalidInput) || errors.Is(err, kalkan.ErrJavaWorkerFailed) {
+			t.Errorf("%s: empty=%t err=%v", op, empty, err)
+		}
+		got, err := c.X509ExportCertificateFromStore(ctx)
+		if err != nil || !got.Equal(key) {
+			t.Fatalf("lost key after %s: %v", op, err)
+		}
+	}
+	for _, data := range [][]byte{{0x30, 0}, {0x30, 4, 6, 1}, []byte("ordinary text"), {0x30, 11, 6, 9, 42, 134, 72, 134, 247, 13, 1, 7, 2}} {
+		src := kalkan.DER(data)
+		result, err := c.VerifyCMS(ctx, kalkan.VerifyCMSRequest{Signature: src})
+		check("VerifyCMS", result == nil, err)
+		certs, err := c.GetCertFromCMS(ctx, src)
+		check("GetCertFromCMS", certs == nil, err)
+		stamp, err := c.GetTimeFromSig(ctx, src)
+		check("GetTimeFromSig", stamp.IsZero(), err)
+	}
+}
+
+func TestJavaVerifyCMSAttachedEncodings(t *testing.T) {
+	requireJavaValidationProvider(t)
+	pki := newJavaValidationPKI(t, "http://unused.invalid")
+	client := openJavaIntegrationClient(t, pki.trust(t)...)
+	payload := []byte("example\x00\x00")
+	der := pki.cms(t, payload, "none")
+	var outer asn1.RawValue
+	if _, err := asn1.Unmarshal(der, &outer); err != nil {
+		t.Fatal(err)
+	}
+	ber := append(append([]byte{0x30, 0x80}, outer.Bytes...), 0, 0)
+	for name, encoded := range map[string][]byte{"DER": der, "BER": ber} {
+		t.Run(name, func(t *testing.T) {
+			file := kalkan.File(javaIntegrationFile(t, "attached.cms", encoded))
+			for _, src := range []kalkan.Source{kalkan.Bytes(encoded), file} {
+				got, err := client.VerifyCMS(t.Context(), kalkan.VerifyCMSRequest{Signature: src, SignerID: 1})
+				if err != nil {
+					t.Errorf("file=%t: %v", src.Describe().File, err)
+					continue
+				}
+				want := payload
+				if src.Describe().File {
+					want = nil
+				}
+				if !bytes.Equal(got.Data, want) || !bytes.Equal(got.SignerCert, pki.leaf.cert.Raw) {
+					t.Errorf("file=%t: unexpected payload or signer", src.Describe().File)
+				}
+			}
+		})
 	}
 }

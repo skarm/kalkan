@@ -313,6 +313,19 @@ jobs:
             fi
           done
 
+      - name: Set up worker build compiler
+        if: matrix.os == 'ubuntu-latest' && matrix.java == '26'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17.0.14+7'
+
+      - name: Rebuild embedded worker and verify checked-in artifacts
+        if: matrix.os == 'ubuntu-latest' && matrix.java == '26'
+        run: |
+          make java-worker
+          git diff --exit-code -- internal/javakalkan/worker internal/javakalkan/wire_generated.go
+
       - name: Java SDK integration tests including XML and WS-Security
         run: go test -count=1 -timeout=5m ./...
 

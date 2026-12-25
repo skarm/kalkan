@@ -9,14 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/skarm/kalkan/ckalkan"
 )
 
 func TestNetworkCallbackAndRecovery(t *testing.T) {
@@ -33,7 +29,7 @@ func TestNetworkCallbackAndRecovery(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		_, _ = w.Write([]byte("authenticated by Java"))
+		_, _ = w.Write([]byte("0123456789abcdef0123456789abcdef"))
 	}))
 	defer server.Close()
 	t.Setenv("KALKAN_JAVA_TEST_URL", server.URL)
@@ -43,13 +39,13 @@ func TestNetworkCallbackAndRecovery(t *testing.T) {
 	}
 	for _, failure := range []bool{false, true, false} {
 		reject.Store(failure)
-		result, err := c.HashData(ckalkan.SHA256, 0, nil)
+		result, err := c.HashData(SHA256, Input{})
 		if failure {
 			var remote *Error
 			if !errors.As(err, &remote) || remote.Code != 3 || errors.Is(err, ErrWorkerFailed) {
 				t.Fatalf("HTTP failure = %v; want recoverable validation failure", err)
 			}
-		} else if err != nil || string(result) != "authenticated by Java" {
+		} else if err != nil || string(result) != "0123456789abcdef0123456789abcdef" {
 			t.Fatalf("callback response = %q, %v", result, err)
 		}
 	}
@@ -72,7 +68,7 @@ func TestNetworkCallbackCancellation(t *testing.T) {
 	defer cancel()
 	c = c.WithContext(ctx)
 	done := make(chan error, 1)
-	go func() { _, err := c.HashData(ckalkan.SHA256, 0, nil); done <- err }()
+	go func() { _, err := c.HashData(SHA256, Input{}); done <- err }()
 	select {
 	case <-started:
 	case <-time.After(5 * time.Second):
@@ -129,24 +125,6 @@ func TestValidationFetchBoundaries(t *testing.T) {
 	}
 }
 
-func TestLocalCRLBundleLimit(t *testing.T) {
-	dir := t.TempDir()
-	for _, name := range []string{"issuer.crl", "root.der"} {
-		if err := os.WriteFile(filepath.Join(dir, name), bytes.Repeat([]byte{1}, 100), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	c := New(Config{MaxInputSize: 300}).WithContext(t.Context())
-	if _, _, err := c.revocationSource("crl", dir); !errors.Is(err, errEvidenceSize) {
-		t.Fatalf("combined CRL limit = %v", err)
-	}
-	c.cfg.MaxInputSize = 1024
-	source, bundle, err := c.revocationSource("crl", dir)
-	if err != nil || source != "" || bytes.Count(bundle, []byte("BEGIN X509 CRL")) != 2 {
-		t.Fatalf("CRL bundle = %q, %v", bundle, err)
-	}
-}
-
 func TestExplicitProxyRoutingAndPolicy(t *testing.T) {
 	var requests atomic.Int32
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -168,7 +146,7 @@ func TestExplicitProxyRoutingAndPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := New(Config{}).WithContext(t.Context())
-	if err := c.configureProxy(ckalkan.ProxyRequest{Flags: ckalkan.ProxyOn | ckalkan.ProxyAuth, Address: host, Port: port, User: "user", Password: "pass"}); err != nil {
+	if err := c.configureProxy(Proxy{Enabled: true, Address: host, Port: port, User: "user", Password: "pass"}); err != nil {
 		t.Fatal(err)
 	}
 	body, err := c.fetch("TSP", "http://responder.invalid/status", []byte("request"))
@@ -179,7 +157,7 @@ func TestExplicitProxyRoutingAndPolicy(t *testing.T) {
 	if _, err := c.fetch("TSP", "http://responder.invalid/status", nil); !errors.Is(err, errEndpoint) || requests.Load() != 1 {
 		t.Fatal("proxy bypassed URL policy")
 	}
-	if err := c.configureProxy(ckalkan.ProxyRequest{}); err != nil || c.proxyURL != nil {
+	if err := c.configureProxy(Proxy{}); err != nil || c.proxyURL != nil {
 		t.Fatalf("proxy disable: %v", err)
 	}
 }

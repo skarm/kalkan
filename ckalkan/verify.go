@@ -21,8 +21,7 @@ func (c *Client) VerifyData(req VerifyDataRequest) (VerifyDataResult, error) {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[cmsContext](c, "VerifyData")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return VerifyDataResult{}, err
 	}
 
@@ -60,7 +59,7 @@ func (c *Client) VerifyData(req VerifyDataRequest) (VerifyDataResult, error) {
 
 		c.clearErrorLocked()
 
-		result, err := ctx.VerifyData(call)
+		result, err := c.ctx.VerifyData(call)
 		if err != nil {
 			return VerifyDataResult{}, err
 		}
@@ -69,7 +68,7 @@ func (c *Client) VerifyData(req VerifyDataRequest) (VerifyDataResult, error) {
 		// recording the failure in the last-error slot. Read it before any
 		// diagnostics or retries, under the same process lock as the call.
 		if ErrorCode(result.Code) == ErrorOK {
-			if code := platformCMSLastError(ctx); code != ErrorOK {
+			if code := platformCMSLastError(c.ctx); code != ErrorOK {
 				return VerifyDataResult{}, c.wrapCodeLocked(code)
 			}
 		}

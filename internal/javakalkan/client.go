@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/skarm/kalkan/ckalkan"
 	"github.com/skarm/kalkan/internal/javakalkan/worker"
@@ -38,9 +39,9 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error {
 	switch e.Code {
-	case 1:
+	case wireInvalidArgument:
 		return ErrInvalidInput
-	case 2:
+	case wireUnsupported:
 		return ErrUnsupported
 	default:
 		return nil
@@ -53,7 +54,7 @@ type Config struct {
 	XMLLibraries     []string
 	MaxInputSize     int64
 	MaxOutputSize    int
-	RevocationMode   string
+	RevocationMode   RevocationMode
 	RevocationSource string
 	ValidateURL      func(string) (string, error)
 }
@@ -68,7 +69,7 @@ type Client struct {
 	reader    *bufio.Reader
 	exited    chan struct{}
 	directory string
-	failed    error
+	failed    bool
 	closed    bool
 	proxyURL  *url.URL
 }
@@ -93,8 +94,8 @@ func (c *Client) WithContext(ctx context.Context) *Operation {
 }
 
 func (c *Operation) Init() error {
-	if c.closed {
-		return ErrWorkerFailed
+	if err := c.Err(); err != nil {
+		return err
 	}
 
 	if c.cmd != nil {
@@ -121,10 +122,19 @@ func (c *Operation) Init() error {
 
 	launcher, err := exec.LookPath(executable)
 	if err != nil {
-		return fmt.Errorf("kalkan java: find JDK launcher: %w", err)
+		return fmt.Errorf("kalkan java: find Java launcher: %w", err)
 	}
 
-	c.directory, err = os.MkdirTemp("", "kalkan-java-")
+	tempDir, err := absoluteWorkerPath(os.TempDir())
+	if err != nil {
+		return err
+	}
+
+	if strings.ContainsRune(tempDir, os.PathListSeparator) {
+		return fmt.Errorf("%w: Java temporary directory contains a classpath separator", ErrInvalidInput)
+	}
+
+	c.directory, err = os.MkdirTemp(tempDir, "kalkan-java-")
 	if err != nil {
 		return fmt.Errorf("kalkan java: create worker directory: %w", err)
 	}
@@ -143,7 +153,7 @@ func (c *Operation) Init() error {
 		classpath = append(classpath, library)
 	}
 
-	sourcePath, err := worker.Prepare(c.directory, len(c.cfg.XMLLibraries) != 0)
+	jar, err := worker.Prepare(c.directory)
 	if err != nil {
 		return err
 	}
@@ -165,12 +175,12 @@ func (c *Operation) Init() error {
 	c.reader = bufio.NewReader(output)
 	// Private pipes keep protocol bytes separate from application stdio and
 	// prevent exec.Cmd.Wait from closing a reader while a reply is drained.
-	c.cmd = exec.Command(launcher, "-cp", strings.Join(classpath, string(os.PathListSeparator)), sourcePath, c.directory, strconv.FormatBool(len(c.cfg.XMLLibraries) != 0)) //nolint:noctx // Operation contexts terminate the session below.
+	c.cmd = exec.Command(launcher, "-cp", strings.Join(append([]string{jar}, classpath...), string(os.PathListSeparator)), "kalkan.worker.Main", strconv.FormatBool(len(c.cfg.XMLLibraries) != 0)) //nolint:noctx // Operation contexts terminate the session below.
 
 	c.cmd.Stdin, c.cmd.Stdout, c.cmd.Stderr = childInput, childOutput, io.Discard
 	if err := c.cmd.Start(); err != nil {
 		c.cmd = nil
-		return fmt.Errorf("kalkan java: start JDK: %w", err)
+		return fmt.Errorf("kalkan java: start Java: %w", err)
 	}
 
 	_ = childInput.Close()
@@ -179,18 +189,20 @@ func (c *Operation) Init() error {
 	c.exited = make(chan struct{})
 	go func() { _ = c.cmd.Wait(); close(c.exited) }()
 
-	fields, err := c.call("Init", 0, 1, []byte(strconv.Itoa(c.cfg.MaxOutputSize)))
+	fields, err := wireInit{
+		Limit: c.cfg.MaxOutputSize,
+	}.call(c)
 	if err != nil {
 		return err
 	}
 
-	if string(fields[0]) != "kalkan-java/1" {
+	if fields.Version != wireVersion {
 		return c.fail(errors.New("incompatible worker protocol"))
 	}
 
 	mode := c.cfg.RevocationMode
 	if mode == "" {
-		mode = "ocsp"
+		mode = RevocationModeOCSP
 	}
 
 	source, local, err := c.revocationSource(mode, c.cfg.RevocationSource)
@@ -198,7 +210,11 @@ func (c *Operation) Init() error {
 		return err
 	}
 
-	_, err = c.call("ConfigureRevocation", 10, 0, []byte(mode), []byte(source), local)
+	_, err = wireConfigureRevocation{
+		Mode:      mode,
+		Source:    source,
+		LocalCRLs: local,
+	}.call(c)
 
 	return err
 }
@@ -232,10 +248,23 @@ func (c *Client) Close() error {
 	return err
 }
 
-func (c *Client) fail(err error) error {
-	if c.failed == nil {
-		c.failed = errors.Join(ErrWorkerFailed, err)
+// A failed session is terminal. Only the interrupted call owns its context
+// error; subsequent callers must be able to distinguish a dead worker.
+func (c *Client) Err() error {
+	if c.closed || c.failed {
+		return ErrWorkerFailed
 	}
+
+	select {
+	case <-c.exited:
+		return ErrWorkerFailed
+	default:
+		return nil
+	}
+}
+
+func (c *Client) fail(err error) error {
+	c.failed = true
 
 	if c.cmd != nil && c.cmd.Process != nil {
 		_ = c.cmd.Process.Kill()
@@ -249,7 +278,7 @@ func (c *Client) fail(err error) error {
 		_ = c.output.Close()
 	}
 
-	return c.failed
+	return errors.Join(ErrWorkerFailed, err)
 }
 
 type workerReply struct {
@@ -257,12 +286,22 @@ type workerReply struct {
 	err    error
 }
 
-func (c *Operation) call(operation string, opcode int32, expected int, fields ...[]byte) ([][]byte, error) {
-	if c.failed != nil {
-		return nil, c.failed
+func (c *Operation) call(operation request) ([][]byte, error) {
+	if operation.secretMask != 0 {
+		defer func() {
+			for i, field := range operation.fields {
+				if operation.secretMask&(1<<i) != 0 {
+					clear(field)
+				}
+			}
+		}()
 	}
 
-	if c.closed || c.input == nil {
+	if err := c.Err(); err != nil {
+		return nil, err
+	}
+
+	if c.input == nil {
 		return nil, ErrWorkerFailed
 	}
 
@@ -270,7 +309,12 @@ func (c *Operation) call(operation string, opcode int32, expected int, fields ..
 		return nil, err
 	}
 
-	for _, field := range fields {
+	fields := operation.fields
+	for i, field := range fields {
+		if operation.textMask&(1<<i) != 0 && !utf8.Valid(field) {
+			return nil, fmt.Errorf("%w: %s requires valid UTF-8 text", ErrInvalidInput, operation.name)
+		}
+
 		if len(field) > math.MaxInt32 {
 			return nil, fmt.Errorf("%w: request field exceeds Java array limit", ErrInvalidInput)
 		}
@@ -278,7 +322,7 @@ func (c *Operation) call(operation string, opcode int32, expected int, fields ..
 
 	done := make(chan workerReply, 1)
 
-	go func() { values, err := c.exchange(opcode, fields); done <- workerReply{values, err} }()
+	go func() { values, err := c.exchange(operation); done <- workerReply{values, err} }()
 
 	var result workerReply
 	select {
@@ -300,8 +344,8 @@ func (c *Operation) call(operation string, opcode int32, expected int, fields ..
 	if result.err != nil {
 		var remote *Error
 		if errors.As(result.err, &remote) {
-			remote.Operation = operation
-			if remote.Code == 4 {
+			remote.Operation = operation.name
+			if remote.Code == wireOutputLimit {
 				limit := c.cfg.MaxOutputSize
 				if limit < 0 {
 					return nil, c.fail(errors.New("invalid configured output limit"))
@@ -312,7 +356,7 @@ func (c *Operation) call(operation string, opcode int32, expected int, fields ..
 					return nil, c.fail(errors.New("invalid output limit response"))
 				}
 
-				return nil, &ckalkan.OutputBufferLimitError{Operation: operation, Requested: requested, Limit: uint64(limit)}
+				return nil, &ckalkan.OutputBufferLimitError{Operation: operation.name, Requested: requested, Limit: uint64(limit)}
 			}
 
 			return nil, remote
@@ -321,8 +365,12 @@ func (c *Operation) call(operation string, opcode int32, expected int, fields ..
 		return nil, c.fail(result.err)
 	}
 
-	if len(result.fields) != expected {
-		return nil, c.fail(errors.New("invalid worker response field count"))
+	if operation.opcode != wireInitCode {
+		for _, field := range result.fields {
+			if err := c.CheckOutputSize(operation.name, len(field)); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	return result.fields, nil

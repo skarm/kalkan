@@ -10,14 +10,13 @@ func (c *Client) SetTSAURL(tsaURL string) error {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[networkContext](c, "SetTSAURL")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return err
 	}
 
 	c.clearErrorLocked()
 
-	return c.wrapCodeLocked(ErrorCode(ctx.SetTSAURL(tsaURL)))
+	return c.wrapCodeLocked(ErrorCode(c.ctx.SetTSAURL(tsaURL)))
 }
 
 // SetProxy applies the native HTTP proxy mode and connection parameters in req.
@@ -31,14 +30,13 @@ func (c *Client) SetProxy(req ProxyRequest) error {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[networkContext](c, "SetProxy")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return err
 	}
 
 	c.clearErrorLocked()
 
-	return c.wrapCodeLocked(ErrorCode(ctx.SetProxy(kalkancrypt.ProxyCall{
+	return c.wrapCodeLocked(ErrorCode(c.ctx.SetProxy(kalkancrypt.ProxyCall{
 		Flags:    nativeFlags,
 		Address:  req.Address,
 		Port:     req.Port,

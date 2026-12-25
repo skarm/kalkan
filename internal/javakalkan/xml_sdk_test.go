@@ -459,3 +459,201 @@ const (
 	xmlnsWSU    = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"
 	xmlnsDSig   = "http://www.w3.org/2000/09/xmldsig#"
 )
+
+func TestJavaXMLWireEncoding(t *testing.T) {
+	client := javaXMLIntegrationClient(t, true)
+	signer, err := client.X509ExportCertificateFromStore(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ label, encoded, want string }{
+		{"UTF-8", "Привет", "Привет"},
+		{"UTF8", "café", "café"},
+		{"US-ASCII", "hello", "hello"},
+		{"ISO-8859-1", "caf\xe9", "café"},
+		{"windows-1251", "\xcf\xf0\xe8\xe2\xe5\xf2", "Привет"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			doc := []byte(`<?xml version="1.0" encoding="` + tc.label + `"?><!--before--><x>` + tc.encoded + `</x><?after ok?>`)
+			signed, err := client.SignXML(t.Context(), kalkan.SignXMLRequest{XML: kalkan.Bytes(doc), CertificateTimeCheck: kalkan.SkipCertificateTimeCheck})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, part := range []string{tc.want, "<!--before-->", "<?after ok?>"} {
+				if !bytes.Contains(signed.XML, []byte(part)) {
+					t.Fatalf("missing %q", part)
+				}
+			}
+			javaXMLVerify(t, client, signed.XML, "")
+			certs, err := client.GetCertFromXML(t.Context(), kalkan.Bytes(signed.XML))
+			if err != nil || len(certs) != 1 || !bytes.Equal(signer.Raw, certs[0].Raw) {
+				t.Fatalf("unexpected signer: %v", err)
+			}
+		})
+	}
+}
+
+func TestJavaXMLProfileErrorsPreserveSession(t *testing.T) {
+	client := javaXMLIntegrationClient(t, true)
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if !errors.Is(err, kalkan.ErrInvalidInput) || errors.Is(err, kalkan.ErrJavaWorkerFailed) {
+			t.Fatalf("profile error: %v", err)
+		}
+		if _, err := client.X509ExportCertificateFromStore(ctx); err != nil {
+			t.Fatalf("session lost: %v", err)
+		}
+	}
+	for _, ns := range []string{xmlnsSOAP, xmlnsSOAP12} {
+		doc := `<s:Envelope xmlns:s="` + ns + `" xmlns:w="` + xmlnsWSU + `"><s:Body w:Id="body"><x/></s:Body></s:Envelope>`
+		for _, id := range []string{"", "body"} {
+			_, err := client.SignXML(ctx, kalkan.SignXMLRequest{XML: kalkan.Bytes([]byte(doc)), SignNodeID: id, CertificateTimeCheck: kalkan.SkipCertificateTimeCheck})
+			check(err)
+		}
+	}
+	for _, payload := range []string{`<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/>`, `<x xmlns:d="http://www.w3.org/2000/09/xmldsig#"><d:SignedInfo><d:Reference URI="#body"/></d:SignedInfo></x>`} {
+		_, err := client.SignWSSE(ctx, kalkan.SignWSSERequest{XML: kalkan.Bytes([]byte(payload)), WrapSOAP: true, BodyID: "body", CertificateTimeCheck: kalkan.SkipCertificateTimeCheck})
+		check(err)
+	}
+	_, err := client.SignXML(ctx, kalkan.SignXMLRequest{XML: kalkan.Bytes([]byte("<broken>"))})
+	check(err)
+	_, err = client.SignXML(ctx, kalkan.SignXMLRequest{XML: kalkan.Bytes([]byte(`<?xml version="1.1"?><x/>`))})
+	if !errors.Is(err, kalkan.ErrJavaUnsupported) {
+		t.Fatalf("XML 1.1: %v", err)
+	}
+	if _, err := client.X509ExportCertificateFromStore(ctx); err != nil {
+		t.Fatalf("session lost after XML 1.1: %v", err)
+	}
+}
+
+func TestJavaXMLAppendProfile(t *testing.T) {
+	c := javaXMLIntegrationClient(t, true)
+	ctx := t.Context()
+	key, err := c.X509ExportCertificateFromStore(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := kalkan.SignXMLRequest{XML: kalkan.Bytes([]byte(`<doc xmlns:p="urn:slot"><p:slot/><a Id="one"/><b Id="two"/></doc>`)), SignNodeID: "one", CertificateTimeCheck: kalkan.SkipCertificateTimeCheck}
+	first, err := c.SignXML(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.XML = kalkan.Bytes(first.XML)
+	req.SignNodeID = "two"
+	check := func(want error) {
+		t.Helper()
+		out, err := c.SignXML(ctx, req)
+		if out != nil || !errors.Is(err, want) || errors.Is(err, kalkan.ErrJavaWorkerFailed) {
+			t.Fatalf("parent %s: %v, want %v", req.ParentSignNode, err, want)
+		}
+		got, err := c.X509ExportCertificateFromStore(ctx)
+		if err != nil || !got.Equal(key) {
+			t.Fatalf("lost key: %v", err)
+		}
+	}
+	for _, parent := range []string{"X509Data", "Signature", "KeyInfo", "SignedInfo", "ds:X509Certificate"} {
+		req.ParentSignNode = parent
+		check(kalkan.ErrInvalidInput)
+	}
+	req.ParentSignNode = ""
+	req.XML = kalkan.Bytes(bytes.Replace(first.XML, []byte(`URI="#one"`), []byte(`xmlns:q="urn:other" q:URI="#two" URI="#one"`), 1))
+	check(kalkan.ErrInvalidInput)
+	req.XML = kalkan.Bytes(bytes.Replace(first.XML, []byte(`<ds:KeyInfo>`), []byte(`<ds:KeyInfo Id="inside">`), 1))
+	req.SignNodeID = "inside"
+	check(kalkan.ErrInvalidInput)
+	req.SignNodeID = "two"
+	req.ParentSignNode = "p:slot"
+	req.ParentNamespace = "urn:slot"
+	start, end := bytes.Index(first.XML, []byte("<ds:KeyInfo>")), bytes.Index(first.XML, []byte("</ds:KeyInfo>"))
+	if start < 0 || end <= start {
+		t.Fatal("missing KeyInfo")
+	}
+	req.XML = kalkan.Bytes(append(bytes.Clone(first.XML[:start]), first.XML[end+len("</ds:KeyInfo>"):]...))
+	check(kalkan.ErrJavaUnsupported)
+	for _, encoding := range []string{"UTF-8", "ISO-8859-1"} {
+		t.Run(encoding, func(t *testing.T) {
+			// The original document contains only ASCII. Change the declaration
+			// to exercise the DOM-side comparison for legacy XML encodings.
+			input := bytes.Replace(first.XML, []byte(`encoding="UTF-8"`), []byte(`encoding="`+encoding+`"`), 1)
+			if encoding != "UTF-8" && bytes.Equal(input, first.XML) {
+				t.Fatal("missing XML declaration")
+			}
+			req.XML = kalkan.Bytes(input)
+			second, err := c.SignXML(ctx, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			javaXMLVerify(t, c, second.XML, "")
+			certs, err := c.GetCertFromXML(ctx, kalkan.Bytes(second.XML))
+			if err != nil || len(certs) != 2 || !certs[0].Equal(key) || !certs[1].Equal(key) {
+				t.Fatalf("signers: %v", err)
+			}
+			if !bytes.Contains(second.XML, []byte(`<p:slot><ds:Signature`)) || !bytes.Contains(second.XML, []byte(`URI="#two"`)) {
+				t.Fatal("incorrect signature placement or target")
+			}
+		})
+	}
+}
+
+func TestJavaXMLSerializationMethod(t *testing.T) {
+	c := javaXMLIntegrationClient(t, true)
+	for _, root := range []string{"html", "HTML", "doc", `html xmlns="http://www.w3.org/1999/xhtml"`} {
+		doc := `<?before ok?><!--keep--><` + root + `><body>abc &amp; xyz<br/></body></` + strings.Fields(root)[0] + `><?after ok?>`
+		out, err := c.SignXML(t.Context(), kalkan.SignXMLRequest{XML: kalkan.Bytes([]byte(doc)), CertificateTimeCheck: kalkan.SkipCertificateTimeCheck})
+		if err != nil {
+			t.Fatalf("%s: %v", root, err)
+		}
+		for _, part := range []string{"<?before ok?>", "<!--keep-->", "abc &amp; xyz", "<br/>", "<?after ok?>"} {
+			if !bytes.Contains(out.XML, []byte(part)) {
+				t.Fatalf("%s lost %s", root, part)
+			}
+		}
+		javaXMLVerify(t, c, out.XML, "")
+	}
+}
+
+func TestJavaXMLUnknownEncoding(t *testing.T) {
+	c := javaXMLIntegrationClient(t, true)
+	key, err := c.X509ExportCertificateFromStore(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := c.SignXML(t.Context(), kalkan.SignXMLRequest{XML: kalkan.Bytes([]byte(`<?xml version="1.0" encoding="unknown-encoding"?><doc/>`))})
+	if out != nil || !errors.Is(err, kalkan.ErrInvalidInput) {
+		t.Fatalf("unknown encoding: %v", err)
+	}
+	got, err := c.X509ExportCertificateFromStore(t.Context())
+	if err != nil || !got.Equal(key) {
+		t.Fatalf("lost key: %v", err)
+	}
+}
+
+func TestJavaMalformedSignerCertificates(t *testing.T) {
+	c := javaXMLIntegrationClient(t, true)
+	ctx := t.Context()
+	key, err := c.X509ExportCertificateFromStore(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(op string, empty bool, err error) {
+		t.Helper()
+		if !empty || !errors.Is(err, kalkan.ErrInvalidInput) || errors.Is(err, kalkan.ErrJavaWorkerFailed) {
+			t.Errorf("%s empty=%t: %v", op, empty, err)
+		}
+		got, err := c.X509ExportCertificateFromStore(ctx)
+		if err != nil || !got.Equal(key) {
+			t.Fatalf("lost key after %s: %v", op, err)
+		}
+	}
+	for _, raw := range [][]byte{nil, []byte("not a certificate"), []byte(" "), {48, 0}, {48, 2, 5, 0}, append(bytes.Clone(key.Raw), 1)} {
+		doc := kalkan.Bytes([]byte(`<r xmlns:d="http://www.w3.org/2000/09/xmldsig#"><d:Signature><d:KeyInfo><d:X509Data><d:X509Certificate>` + base64.StdEncoding.EncodeToString(raw) + `</d:X509Certificate></d:X509Data></d:KeyInfo></d:Signature></r>`))
+		certs, err := c.GetCertFromXML(ctx, doc)
+		check("GetCertFromXML", certs == nil, err)
+		verification, err := c.VerifyXML(ctx, kalkan.VerifyXMLRequest{XML: doc})
+		check("VerifyXML", verification == nil, err)
+		result, err := c.ValidateCertificate(ctx, kalkan.ValidateCertificateRequest{Mode: kalkan.CertificateValidationNone, Certificate: kalkan.Bytes(raw)})
+		check("ValidateCertificate", result == nil, err)
+		check("LoadTrustedCertificate", true, c.LoadTrustedCertificate(ctx, kalkan.TrustedCertificate{Data: raw, Format: kalkan.CertificateDER, Type: kalkan.CertificateUser}))
+	}
+}

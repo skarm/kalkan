@@ -51,6 +51,24 @@ func TestClientFixtureCMSCertificateExtraction(t *testing.T) {
 	if bytes.Equal(firstCert.Raw, secondCert.Raw) {
 		t.Fatal("CMS extraction fixture keys have the same certificate")
 	}
+	for _, tc := range []struct {
+		name     string
+		original *CMS
+		detached bool
+		data     []byte
+	}{
+		{"attached payload mismatch", first, false, []byte("other")},
+		{"detached payload mismatch", detachedFirst, true, []byte("other")},
+		{"attached as detached", first, true, payload},
+		{"detached as attached", detachedFirst, false, payload},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := client.SignCMS(ctx, SignCMSRequest{Data: Bytes(tc.data), ExistingSignature: DER(tc.original.Data), Detached: tc.detached, IncludeCertificate: true, CertificateTimeCheck: SkipCertificateTimeCheck})
+			if err == nil || result != nil {
+				t.Fatal("inconsistent append succeeded")
+			}
+		})
+	}
 	// Append through the public API with independent payload/CMS encodings.
 	// Both original signers and the payload must survive every representation.
 	for _, original := range []struct {
@@ -199,9 +217,9 @@ func TestClientFixtureXMLCertificateExtraction(t *testing.T) {
 	requireContains(t, "two-signer XML verification", verified.Info, "Signature is OK")
 	t.Run("duplicate Signature attributes preserve native parsing errors", func(t *testing.T) {
 		document := bytes.Replace(second.XML, []byte(`Id="1"`), []byte(`Id="1" Id="2"`), 1)
-		native, ok := client.session.WithContext(ctx).(*ckalkan.Client)
+		native, ok := testNativeBackend(t, client).sdk.(*ckalkan.Client)
 		if !ok {
-			t.Fatalf("fixture SDK type = %T, want *ckalkan.Client", client.session.WithContext(ctx))
+			t.Fatalf("fixture SDK type = %T, want *ckalkan.Client", testNativeBackend(t, client).sdk)
 		}
 		_, nativeErr := native.GetCertFromXML(document, 1)
 		requireKalkanErrorCode(t, nativeErr, ckalkan.ErrorXMLParse)

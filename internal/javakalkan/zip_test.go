@@ -3,14 +3,43 @@ package javakalkan
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/skarm/kalkan/ckalkan"
 )
+
+func TestZIPOutputLimitAndExclusiveCreation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "output.zip")
+	entries := map[string][]byte{"payload": []byte("data")}
+	op := New(Config{MaxInputSize: 64}).WithContext(t.Context())
+	var limit *ckalkan.OutputBufferLimitError
+	if err := op.writeZIP(path, entries); !errors.As(err, &limit) || limit.Limit != 64 || limit.Requested <= 64 {
+		t.Fatalf("archive overhead = %v, want size limit", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("partial archive left behind: %v", err)
+	}
+
+	op.cfg.MaxInputSize = 4096
+	if err := op.writeZIP(path, entries); err != nil {
+		t.Fatal(err)
+	}
+	if err := op.writeZIP(path, entries); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("second write = %v, want existing destination", err)
+	}
+	read, err := op.zipEntries(path)
+	if err != nil || !bytes.Equal(read.files["payload"], entries["payload"]) {
+		t.Fatalf("original archive = %v, %v", read, err)
+	}
+}
 
 func TestZIPInputBoundaries(t *testing.T) {
 	for _, tc := range []struct {
@@ -20,6 +49,8 @@ func TestZIPInputBoundaries(t *testing.T) {
 		limit   int64
 	}{
 		{"duplicate", []string{"data", "data"}, []byte("data"), 4096},
+		{"Greek case alias", []string{"Σ.txt", "ς.txt"}, []byte("data"), 4096},
+		{"canonical alias", []string{"café", "cafe\u0301"}, []byte("data"), 4096},
 		{"case alias", []string{"data", "DATA"}, []byte("data"), 4096},
 		{"traversal", []string{"../data"}, []byte("data"), 4096},
 		{"absolute path", []string{"/data"}, []byte("data"), 4096},
@@ -213,8 +244,222 @@ func TestZIP64LocalSizes(t *testing.T) {
 			if err == nil {
 				t.Fatal("inconsistent ZIP64 local size accepted")
 			}
-		} else if err != nil || !bytes.Equal(entries["payload"], data) {
+		} else if err != nil || !bytes.Equal(entries.files["payload"], data) {
 			t.Fatalf("bounded ZIP64 rejected: %v", err)
 		}
+	}
+}
+
+func TestZIPRejectsUnrepresentableXMLNames(t *testing.T) {
+	for _, name := range []string{"bad\x01name", "bad\xffname", "bad\uffffname", "bad\ufffename"} {
+		if safeZIPName(name) {
+			t.Errorf("accepted name %q which cannot round-trip in XML", name)
+		}
+	}
+}
+
+func TestDirectoryInputsPreserveSymlinkParents(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"actual/sub", "actual/input", "input"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(filepath.Join(dir, "actual", "sub"), link); err != nil {
+		t.Skip(err)
+	}
+	for name, data := range map[string]string{"actual/input/list.crl": "0\x03\x02\x01\x01", "input/list.crl": "0\x03\x02\x01\x02"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	op := New(Config{}).WithContext(t.Context())
+	for _, suffix := range []string{"", "/", "/.", "//././"} {
+		if _, err := op.zipSigningInputs(link + suffix); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("root link suffix %q: %v", suffix, err)
+		}
+	}
+	source := link + "/../input"
+	entries, err := op.zipSigningInputs(source)
+	if err != nil || string(entries.files["list.crl"]) != "0\x03\x02\x01\x01" {
+		t.Fatalf("ZIP inputs %v, %v", entries, err)
+	}
+	_, bundle, err := op.revocationSource("crl", source)
+	if err != nil || !bytes.Contains(bundle, []byte("MAMCAQE=")) {
+		t.Fatalf("CRL bundle %q, %v", bundle, err)
+	}
+}
+
+func TestZIPRejectsLiteralListPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("pipe is not a Windows file name character")
+	}
+	dir := t.TempDir()
+	input := filepath.Join(dir, "first")
+	for _, name := range []string{input, input + "|", input + "|second"} {
+		if err := os.WriteFile(name, []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	op := New(Config{}).WithContext(t.Context())
+	for _, name := range []string{input + "|", input + "|second"} {
+		if _, err := op.zipSigningInputs(name); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("ambiguous %q: %v", name, err)
+		}
+	}
+}
+
+func TestZIPFileDirectoryCollisions(t *testing.T) {
+	op := New(Config{}).WithContext(t.Context())
+	for _, tc := range []struct {
+		first, second string
+		valid         bool
+	}{
+		{"doc", "doc/sub", false}, {"DOC/sub", "doc", false}, {"doc/", "doc/sub", true}, {"doc/sub", "doc/", true}, {"doc", "docs/sub", true},
+	} {
+		var buf bytes.Buffer
+		writer := zip.NewWriter(&buf)
+		for _, name := range []string{tc.first, tc.second} {
+			if _, err := writer.Create(name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "input.zip")
+		if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := op.zipEntries(path)
+		if tc.valid && err != nil || !tc.valid && !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("%q, %q: %v", tc.first, tc.second, err)
+		}
+	}
+}
+
+func TestZIPContentsMetadataAndLimits(t *testing.T) {
+	z := newZIPContents(16)
+	if err := z.add("META-İNF", []byte("a"), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := z.validatePayloads(); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("reserved payload: %v", err)
+	}
+	if _, err := z.signed([]byte("m"), "META-INF/signature-a.cms", []byte("s")); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("generated conflict: %v", err)
+	}
+	z = newZIPContents(3)
+	if err := z.add("payload", []byte("a"), false); err != nil {
+		t.Fatal(err)
+	}
+	signed, err := z.signed([]byte("m"), "META-INF/signature-a.cms", []byte("s"))
+	if err != nil || signed.remaining() != 0 {
+		t.Fatalf("exact size: %v", err)
+	}
+	var limit *ckalkan.OutputBufferLimitError
+	if _, err := signed.signed([]byte("m"), "META-INF/signature-a.cms", []byte("ss")); !errors.As(err, &limit) || limit.Requested != 4 || limit.Limit != 3 {
+		t.Fatalf("replacement limit: %v", err)
+	}
+}
+
+func TestZIPListPreservesFileSemantics(t *testing.T) {
+	op := New(Config{}).WithContext(t.Context())
+	dir := t.TempDir()
+	path := filepath.Join(dir, "input.zip")
+	if err := op.writeZIP(path, map[string][]byte{"inner.txt": []byte("payload")}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "other")
+	if err := os.WriteFile(other, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{path + "|", path + "|" + other + "|"} {
+		entries, err := op.zipSigningInputs(name)
+		if err != nil || !bytes.Equal(entries.files["input.zip"], raw) {
+			t.Fatalf("list %s: %v", name, err)
+		}
+	}
+	entries, err := op.zipSigningInputs(path)
+	if err != nil || string(entries.files["inner.txt"]) != "payload" {
+		t.Fatalf("archive: %v", err)
+	}
+	for _, name := range []string{dir + "|", other + "||", "|" + other, other + "||" + path} {
+		if _, err := op.zipSigningInputs(name); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestZIPEntryErrorCategories(t *testing.T) {
+	op := New(Config{}).WithContext(t.Context())
+	path := filepath.Join(t.TempDir(), "archive.zip")
+	if _, err := op.zipEntries(path); !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("missing file: %v", err)
+	}
+	if err := op.writeZIP(path, map[string][]byte{"file": []byte("document")}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := op.WithContext(ctx).zipEntries(path); !errors.Is(err, context.Canceled) || errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("cancellation: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	offset, err := r.File[0].DataOffset()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[offset] = 0xff // Reserved DEFLATE block type.
+	if err = os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := op.zipEntries(path); result != nil || !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("corrupt stream: %v", err)
+	}
+}
+
+func TestZIPAppendRejectsUnchangedCMS(t *testing.T) {
+	c := testClient(t, "unchanged-cms")
+	if err := c.Init(); err != nil {
+		t.Fatal(err)
+	}
+	input, output := filepath.Join(t.TempDir(), "one.zip"), filepath.Join(t.TempDir(), "two.zip")
+	entries := newZIPContents(c.evidenceLimit())
+	if err := entries.add("document", []byte("payload"), false); err != nil {
+		t.Fatal(err)
+	}
+	manifest, name, err := c.newZIPManifest(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := os.ReadFile("../../testdata/cms/individual_detached.der")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := entries.signed(manifest, name, sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = c.writeZIP(input, signed.files); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.SignZIP(input, output, "", true); !errors.Is(err, ErrWorkerFailed) || !errors.Is(c.Err(), ErrWorkerFailed) {
+		t.Fatalf("unchanged ZIP signature: %v", err)
+	}
+	if _, err = os.Stat(output); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected output: %v", err)
 	}
 }

@@ -142,13 +142,9 @@ func TestXMLVerificationMatrix(t *testing.T) {
 					if !errors.Is(err, ErrInvalidInput) || control != nil || !strings.Contains(err.Error(), "ds:Transform Algorithm is not allowed") {
 						t.Fatalf("SOAP transform policy = %+v, %v", control, err)
 					}
-					flags, flagErr := xmlSignatureFlags(canon.value, SkipCertificateTimeCheck)
-					if flagErr != nil {
-						t.Fatal(flagErr)
-					}
 					verify := func(document []byte) (string, error) {
-						return withOperationsResult(client, ctx, "VerifyXML", func(native xmlOperations) (string, error) {
-							return native.VerifyXML("", flags, document)
+						return withBackendResult(client, ctx, "VerifyXML", func(native backend) (string, error) {
+							return native.VerifyXML(ctx, VerifyXMLRequest{XML: Bytes(document), Canonicalization: canon.value, CertificateTimeCheck: SkipCertificateTimeCheck})
 						})
 					}
 					if info, err := verify(signed.XML); err != nil || !strings.Contains(info, "OK") {

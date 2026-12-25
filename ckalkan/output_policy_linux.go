@@ -2,7 +2,7 @@
 
 package ckalkan
 
-func platformCMSLastError(ctx cmsContext) ErrorCode {
+func platformCMSLastError(ctx clientContext) ErrorCode {
 	return ErrorCode(ctx.LastError())
 }
 

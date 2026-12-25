@@ -5,7 +5,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/skarm/kalkan/ckalkan"
+	"github.com/skarm/kalkan/internal/soap"
 )
 
 // XMLCanonicalization selects the XML canonicalization algorithm passed to
@@ -95,7 +95,7 @@ type SignedXML struct {
 	XML []byte
 }
 
-// SignXML signs req.XML and returns the signed document.
+// SignXML signs an ordinary XML document. Use [Client.SignWSSE] for SOAP envelopes.
 func (c *Client) SignXML(ctx context.Context, req SignXMLRequest) (*SignedXML, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -124,20 +124,18 @@ func (c *Client) SignXML(ctx context.Context, req SignXMLRequest) (*SignedXML, e
 		return nil, err
 	}
 
-	flags, err := xmlSignatureFlags(req.Canonicalization, req.CertificateTimeCheck)
+	if root, scanErr := xmlDocumentRoot(bytes.TrimPrefix(input, []byte{0xef, 0xbb, 0xbf})); scanErr == nil && soap.IsEnvelope(root) {
+		return nil, fmt.Errorf("%w: use SignWSSE for a SOAP Envelope", ErrInvalidInput)
+	}
+
+	err = validateXMLSettings(req.Canonicalization, req.CertificateTimeCheck)
 	if err != nil {
 		return nil, err
 	}
 
-	out, err := withOperationsResult(c, ctx, "SignXML", func(operations xmlOperations) ([]byte, error) {
-		return operations.SignXML(ckalkan.SignXMLRequest{
-			Alias:           req.Alias,
-			Flags:           flags,
-			XML:             input,
-			SignNodeID:      req.SignNodeID,
-			ParentSignNode:  req.ParentSignNode,
-			ParentNamespace: req.ParentNamespace,
-		})
+	out, err := withBackendResult(c, ctx, "SignXML", func(ops backend) ([]byte, error) {
+		req.XML = Bytes(input)
+		return ops.SignXML(ctx, req)
 	})
 	if err != nil {
 		return nil, err
@@ -172,7 +170,7 @@ func (c *Client) VerifyXML(ctx context.Context, req VerifyXMLRequest) (*Verifica
 		return nil, err
 	}
 
-	flags, err := xmlSignatureFlags(req.Canonicalization, req.CertificateTimeCheck)
+	err = validateXMLSettings(req.Canonicalization, req.CertificateTimeCheck)
 	if err != nil {
 		return nil, err
 	}
@@ -181,8 +179,9 @@ func (c *Client) VerifyXML(ctx context.Context, req VerifyXMLRequest) (*Verifica
 		return nil, err
 	}
 
-	info, err := withOperationsResult(c, ctx, "VerifyXML", func(operations xmlOperations) (string, error) {
-		return operations.VerifyXML(req.Alias, flags, input)
+	info, err := withBackendResult(c, ctx, "VerifyXML", func(ops backend) (string, error) {
+		req.XML = Bytes(input)
+		return ops.VerifyXML(ctx, req)
 	})
 	if err != nil {
 		return nil, err
@@ -216,22 +215,20 @@ func (c *Client) SignWSSE(ctx context.Context, req SignWSSERequest) (*SignedXML,
 		if err != nil {
 			return nil, err
 		}
-	} else if err := validateSOAPBodyID(bodyID); err != nil {
+	}
+
+	if err := validateXMLStructure(input, bodyID, false); err != nil {
 		return nil, err
 	}
 
-	flags, err := xmlSignatureFlags(req.Canonicalization, req.CertificateTimeCheck)
+	err = validateXMLSettings(req.Canonicalization, req.CertificateTimeCheck)
 	if err != nil {
 		return nil, err
 	}
 
-	out, err := withOperationsResult(c, ctx, "SignWSSE", func(operations xmlOperations) ([]byte, error) {
-		return operations.SignWSSE(ckalkan.SignWSSERequest{
-			Alias:      req.Alias,
-			Flags:      flags,
-			XML:        input,
-			SignNodeID: bodyID,
-		})
+	out, err := withBackendResult(c, ctx, "SignWSSE", func(ops backend) ([]byte, error) {
+		req.XML = Bytes(input)
+		return ops.SignWSSE(ctx, req)
 	})
 	if err != nil {
 		return nil, err
@@ -275,35 +272,10 @@ func xmlInput(source Source, maxInputSize int64) ([]byte, error) {
 	return input, nil
 }
 
-func xmlSignatureFlags(canonicalization XMLCanonicalization, check CertificateTimeCheck) (ckalkan.Flag, error) {
-	flags, err := xmlCanonicalizationFlag(canonicalization)
-	if err != nil {
-		return 0, err
+func validateXMLSettings(mode XMLCanonicalization, check CertificateTimeCheck) error {
+	if mode < XMLCanonicalizationInclusive || mode > XMLCanonicalizationExclusiveWithComments {
+		return fmt.Errorf("%w: unknown XML canonicalization %d", ErrInvalidInput, mode)
 	}
 
-	checkFlags, err := certificateTimeCheckFlag(check)
-	if err != nil {
-		return 0, err
-	}
-
-	return flags | checkFlags, nil
-}
-
-func xmlCanonicalizationFlag(canonicalization XMLCanonicalization) (ckalkan.Flag, error) {
-	switch canonicalization {
-	case XMLCanonicalizationInclusive:
-		return ckalkan.XMLInclC14N, nil
-	case XMLCanonicalizationInclusiveWithComments:
-		return ckalkan.XMLInclC14NComment, nil
-	case XMLCanonicalizationInclusive11:
-		return ckalkan.XMLInclC14N11, nil
-	case XMLCanonicalizationInclusive11WithComments:
-		return ckalkan.XMLInclC14N11Comment, nil
-	case XMLCanonicalizationExclusive:
-		return ckalkan.XMLExclC14N, nil
-	case XMLCanonicalizationExclusiveWithComments:
-		return ckalkan.XMLExclC14NComment, nil
-	default:
-		return 0, fmt.Errorf("%w: unknown XML canonicalization %d", ErrInvalidInput, canonicalization)
-	}
+	return validateTimeCheck(check)
 }

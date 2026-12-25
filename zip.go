@@ -3,8 +3,6 @@ package kalkan
 import (
 	"context"
 	"fmt"
-
-	"github.com/skarm/kalkan/ckalkan"
 )
 
 // SignZIPRequest describes a request to create a KalkanCrypt ZIP container
@@ -65,6 +63,13 @@ type ExtractZIPSignerCertificateRequest struct {
 	CertificateTimeCheck CertificateTimeCheck
 }
 
+type zipSigningInput struct {
+	path   string
+	output zipPlan
+	alias  string
+	check  CertificateTimeCheck
+}
+
 // SignZIP creates a signed ZIP container from req.InputPath.
 // The result contains the actual output path.
 func (c *Client) SignZIP(ctx context.Context, req SignZIPRequest) (*SignedZIP, error) {
@@ -90,7 +95,7 @@ func (c *Client) SignZIP(ctx context.Context, req SignZIPRequest) (*SignedZIP, e
 		return nil, err
 	}
 
-	checkFlags, err := certificateTimeCheckFlag(req.CertificateTimeCheck)
+	err = validateTimeCheck(req.CertificateTimeCheck)
 	if err != nil {
 		return nil, err
 	}
@@ -112,35 +117,31 @@ func (c *Client) SignZIP(ctx context.Context, req SignZIPRequest) (*SignedZIP, e
 		defer cleanup()
 	}
 
-	if err := withOperations(c, ctx, "SignZIP", func(operations zipOperations) error {
+	return withBackendResult(c, ctx, "SignZIP", func(session backend) (*SignedZIP, error) {
 		if err := ensureZIPOutputAbsent(activePlan); err != nil {
-			return err
+			return nil, err
 		}
 
-		return operations.ZipConSign(ckalkan.ZipConSignRequest{
-			Alias:    req.Alias,
-			FilePath: inputPath,
-			Name:     activePlan.nativeName,
-			OutDir:   activePlan.outDir,
-			Flags:    checkFlags,
-		})
-	}); err != nil {
-		return nil, err
-	}
+		if err := session.SignZIP(ctx, zipSigningInput{
+			path: inputPath, output: activePlan, alias: req.Alias, check: req.CertificateTimeCheck,
+		}); err != nil {
+			return nil, err
+		}
 
-	path, err := createdZIPPath(activePlan)
-	if err != nil {
-		return nil, err
-	}
-
-	if atomicOutput {
-		path, err = publishStagedZIP(path, plan)
+		path, err := createdZIPPath(activePlan)
 		if err != nil {
 			return nil, err
 		}
-	}
 
-	return &SignedZIP{Path: path}, nil
+		if atomicOutput {
+			path, err = publishStagedZIP(path, plan)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		return &SignedZIP{Path: path}, nil
+	})
 }
 
 // VerifyZIP verifies the ZIP container at req.Path and returns native
@@ -159,13 +160,14 @@ func (c *Client) VerifyZIP(ctx context.Context, req VerifyZIPRequest) (*Verifica
 		return nil, err
 	}
 
-	flags, err := certificateTimeCheckFlag(req.CertificateTimeCheck)
+	err = validateTimeCheck(req.CertificateTimeCheck)
 	if err != nil {
 		return nil, err
 	}
 
-	info, err := withOperationsResult(c, ctx, "VerifyZIP", func(operations zipOperations) (string, error) {
-		return operations.ZipConVerify(zipPath, flags)
+	info, err := withBackendResult(c, ctx, "VerifyZIP", func(ops backend) (string, error) {
+		req.Path = zipPath
+		return ops.VerifyZIP(ctx, req)
 	})
 	if err != nil {
 		return nil, err
@@ -197,23 +199,25 @@ func (c *Client) ExtractZIPSignerCertificate(ctx context.Context, req ExtractZIP
 		return nil, err
 	}
 
-	flags, err := certificateTimeCheckFlag(req.CertificateTimeCheck)
+	err = validateTimeCheck(req.CertificateTimeCheck)
 	if err != nil {
 		return nil, err
 	}
 
-	cert, err := withOperationsResult(c, ctx, "ExtractZIPSignerCertificate", func(operations zipOperations) ([]byte, error) {
-		return operations.GetCertFromZipFile(zipPath, flags, req.SignerID)
+	return withBackendResult(c, ctx, "ExtractZIPSignerCertificate", func(ops backend) ([]byte, error) {
+		req.Path = zipPath
+
+		cert, err := ops.ZIPCertificate(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+
+		if isEmptyNativeCertificate(cert) {
+			return nil, fmt.Errorf("%w: ZIP signer certificate output is empty", ErrInvalidInput)
+		}
+
+		return cert, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	if isEmptyNativeCertificate(cert) {
-		return nil, fmt.Errorf("%w: ZIP signer certificate output is empty", ErrInvalidInput)
-	}
-
-	return cert, nil
 }
 
 type zipPlan struct {

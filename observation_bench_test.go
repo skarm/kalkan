@@ -10,8 +10,8 @@ func BenchmarkWithOperationsDiagnosticsDisabled(b *testing.B) {
 	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := withOperations(client, ctx, "Init", func(native sessionInitializer) error {
-			return native.Init()
+		if err := withBackend(client, ctx, "Init", func(native backend) error {
+			return native.Init(context.Background())
 		}); err != nil {
 			b.Fatal(err)
 		}
@@ -23,8 +23,8 @@ func BenchmarkWithOperationsResultDiagnosticsDisabled(b *testing.B) {
 	ctx := context.Background()
 	b.ReportAllocs()
 	for b.Loop() {
-		_, err := withOperationsResult(client, ctx, "Init", func(native sessionInitializer) (int, error) {
-			return 1, native.Init()
+		_, err := withBackendResult(client, ctx, "Init", func(native backend) (int, error) {
+			return 1, native.Init(context.Background())
 		})
 		if err != nil {
 			b.Fatal(err)

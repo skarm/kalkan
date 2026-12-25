@@ -19,17 +19,15 @@ import (
 func TestObserverReportsSafeOutcomesWithoutChangingErrors(t *testing.T) {
 	const secret = "https://user:password@private.example/path?token=secret"
 	for _, test := range []struct {
-		name         string
-		err          error
-		expectedCode ckalkan.ErrorCode
-		wantClass    string
-		wantCode     ckalkan.ErrorCode
+		name      string
+		err       error
+		wantClass string
+		wantCode  ckalkan.ErrorCode
 	}{
 		{name: "success", wantClass: "none"},
 		{name: "native", err: &ckalkan.KalkanError{Code: ckalkan.ErrorVerifySign, Message: secret}, wantClass: "native_failure", wantCode: ckalkan.ErrorVerifySign},
 		{name: "plain", err: errors.New(secret), wantClass: "operation_failure"},
 		{name: "output limit", err: &ckalkan.OutputBufferLimitError{Operation: secret, Requested: 2, Limit: 1}, wantClass: "output_limit", wantCode: ckalkan.ErrorBufferTooSmall},
-		{name: "expected", err: &ckalkan.KalkanError{Code: ckalkan.ErrorCertNotFound, Message: secret}, expectedCode: ckalkan.ErrorCertNotFound, wantClass: "expected_status", wantCode: ckalkan.ErrorCertNotFound},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -37,14 +35,14 @@ func TestObserverReportsSafeOutcomesWithoutChangingErrors(t *testing.T) {
 				var observation OperationObservation
 				var count int
 				client := &Client{session: newNativeBackend(&fakeSDK{}), logger: slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})), config: runtimeConfig{observer: func(_ context.Context, event OperationObservation) { observation = event; count++ }}}
-				result, err := withOperationsResult(client, context.Background(), "TestOperation", func(sessionInitializer) (int, error) {
+				result, err := withBackendResult(client, context.Background(), "TestOperation", func(backend) (int, error) {
 					time.Sleep(time.Millisecond)
 					return 7, test.err
-				}, test.expectedCode)
+				})
 				if result != 7 || !errors.Is(err, test.err) {
 					t.Fatalf("public result/error changed: result=%d, same error=%t", result, errors.Is(err, test.err))
 				}
-				if count != 1 || observation.Operation != "TestOperation" || observation.ErrorClass != test.wantClass || observation.NativeCode != test.wantCode || observation.Expected != (test.expectedCode != 0) {
+				if count != 1 || observation.Operation != "TestOperation" || observation.ErrorClass != test.wantClass || observation.NativeCode != test.wantCode || observation.Expected {
 					t.Fatalf("observation = %+v, count = %d", observation, count)
 				}
 				if observation.NativeDuration != time.Millisecond || observation.QueueWait != 0 || observation.TotalDuration != time.Millisecond {
@@ -58,9 +56,6 @@ func TestObserverReportsSafeOutcomesWithoutChangingErrors(t *testing.T) {
 				}
 				if test.wantCode != 0 && !strings.Contains(logs.String(), test.wantCode.Hex()) {
 					t.Fatalf("missing native code: %s", logs.String())
-				}
-				if test.expectedCode != 0 && !strings.Contains(logs.String(), `"level":"DEBUG"`) {
-					t.Fatalf("expected status logged above Debug: %s", logs.String())
 				}
 			})
 		})
@@ -81,7 +76,7 @@ func TestObserverMeasuresCanceledQueueWait(t *testing.T) {
 		queued := &observedQueueContext{Context: ctx, waiting: make(chan struct{})}
 		result := make(chan error, 1)
 		go func() {
-			result <- withOperations(client, queued, "Queued", func(sessionInitializer) error {
+			result <- withBackend(client, queued, "Queued", func(backend) error {
 				t.Error("canceled waiter entered native call")
 				return nil
 			})
@@ -186,7 +181,7 @@ func TestObserverDoesNotHoldNativeGate(t *testing.T) {
 		}
 	}}}
 	call := func() error {
-		return withOperations(client, context.Background(), "Init", func(native sessionInitializer) error { return native.Init() })
+		return withBackend(client, context.Background(), "Init", func(native backend) error { return native.Init(context.Background()) })
 	}
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- call() }()
@@ -252,4 +247,21 @@ func TestWithObserverCoversOpenSetupAndClose(t *testing.T) {
 	if event := awaitTestEvent(t, events, "Close"); event.Operation != "Close" {
 		t.Fatalf("operation = %q, want Close", event.Operation)
 	}
+}
+
+func TestCloseObserverIncludesQueueWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		events := make(chan OperationObservation, 1)
+		client := &Client{session: newNativeBackend(&fakeSDK{closeFunc: func() error { time.Sleep(time.Second); return nil }}), config: runtimeConfig{observer: func(_ context.Context, e OperationObservation) { events <- e }}}
+		gate := client.callGateLocked()
+		<-gate
+		go func() { time.Sleep(7 * time.Second); releaseCallGate(gate) }()
+		if err := client.Close(); err != nil {
+			t.Fatal(err)
+		}
+		event := <-events
+		if event.QueueWait != 7*time.Second || event.NativeDuration != time.Second || event.TotalDuration != 8*time.Second {
+			t.Fatalf("Close: %+v", event)
+		}
+	})
 }

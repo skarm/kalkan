@@ -50,8 +50,8 @@ func TestWithOperationsLoggingDoesNotHoldNativeGate(t *testing.T) {
 	}
 
 	call := func() error {
-		return withOperations(client, context.Background(), "Init", func(native sessionInitializer) error {
-			return native.Init()
+		return withBackend(client, context.Background(), "Init", func(native backend) error {
+			return native.Init(context.Background())
 		})
 	}
 
@@ -109,8 +109,8 @@ func TestWithOperationsResultLoggingDoesNotHoldNativeGate(t *testing.T) {
 	}
 
 	call := func() ([]byte, error) {
-		return withOperationsResult(client, context.Background(), "Hash", func(native hashOperations) ([]byte, error) {
-			return native.HashData(ckalkan.SHA256, 0, []byte("payload"))
+		return withBackendResult(client, context.Background(), "Hash", func(native backend) ([]byte, error) {
+			return native.Hash(context.Background(), HashRequest{Data: Bytes([]byte("payload"))})
 		})
 	}
 
@@ -293,8 +293,8 @@ func TestNativeCallbackPanicReleasesGate(t *testing.T) {
 	func() {
 		defer func() { recovered = recover() }()
 
-		_ = withOperations(client, context.Background(), "Init", func(native sessionInitializer) error {
-			return native.Init()
+		_ = withBackend(client, context.Background(), "Init", func(native backend) error {
+			return native.Init(context.Background())
 		})
 	}()
 	recoveredErr, ok := recovered.(error)
@@ -304,8 +304,8 @@ func TestNativeCallbackPanicReleasesGate(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := withOperations(client, ctx, "Init", func(native sessionInitializer) error {
-		return native.Init()
+	if err := withBackend(client, ctx, "Init", func(native backend) error {
+		return native.Init(context.Background())
 	}); err != nil {
 		t.Fatalf("helper call after panic returned error: %v", err)
 	}
@@ -435,6 +435,7 @@ func TestSignerCertificateLoggingClassifiesEndOfList(t *testing.T) {
 		} {
 			t.Run(operation+"/"+tc.name, func(t *testing.T) {
 				var levels []slog.Level
+				var events []OperationObservation
 				fetch := func(id int) ([]byte, error) {
 					firstID := 1
 					if id == firstID && !tc.firstMissing {
@@ -443,6 +444,7 @@ func TestSignerCertificateLoggingClassifiesEndOfList(t *testing.T) {
 					return nil, &ckalkan.KalkanError{Code: tc.code}
 				}
 				client := &Client{
+					config: runtimeConfig{observer: func(_ context.Context, e OperationObservation) { events = append(events, e) }},
 					session: newNativeBackend(&fakeSDK{
 						getCertFromCMSFunc: func(_ []byte, id int, _ ckalkan.Flag) ([]byte, error) { return fetch(id) },
 						getCertFromXMLFunc: func(_ []byte, id int) ([]byte, error) { return fetch(id) },
@@ -469,6 +471,13 @@ func TestSignerCertificateLoggingClassifiesEndOfList(t *testing.T) {
 				if tc.firstMissing {
 					wantCount = 1
 				}
+				if len(events) != wantCount {
+					t.Fatalf("observations = %+v, want %d", events, wantCount)
+				}
+				last := events[len(events)-1]
+				if last.NativeCode != tc.code || last.Expected != (tc.wantLevel == slog.LevelDebug) {
+					t.Fatalf("last observation = %+v", last)
+				}
 				if len(levels) != wantCount || levels[len(levels)-1] != tc.wantLevel {
 					t.Fatalf("levels = %v, want %d records ending in %v", levels, wantCount, tc.wantLevel)
 				}
@@ -481,7 +490,9 @@ func TestCertificatePropertyLoggingClassifiesOptionalAbsence(t *testing.T) {
 	for _, item := range certificateInfoProperties {
 		t.Run(fmt.Sprint(item.prop), func(t *testing.T) {
 			var level slog.Level
+			var events []OperationObservation
 			client := &Client{
+				config: runtimeConfig{observer: func(_ context.Context, e OperationObservation) { events = append(events, e) }},
 				session: newNativeBackend(&fakeSDK{certificateGetInfoFunc: func(_ []byte, _ ckalkan.CertProp) ([]byte, error) {
 					return nil, &ckalkan.KalkanError{Code: ckalkan.ErrorGetCertProp}
 				}}),
@@ -499,6 +510,13 @@ func TestCertificatePropertyLoggingClassifiesOptionalAbsence(t *testing.T) {
 				}
 			} else {
 				requireKalkanErrorCode(t, err, ckalkan.ErrorGetCertProp)
+			}
+			if len(events) != 1 {
+				t.Fatalf("observations = %+v, want one", events)
+			}
+			event := events[0]
+			if event.NativeCode != ckalkan.ErrorGetCertProp || event.Expected != item.optional || (event.ErrorClass == "expected_status") != item.optional {
+				t.Fatalf("property observation = %+v, optional = %t", event, item.optional)
 			}
 			if level != want {
 				t.Fatalf("level = %v, want %v", level, want)

@@ -6,21 +6,10 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
-
-	"github.com/skarm/kalkan/ckalkan"
 )
 
 // KeyStoreType identifies a KalkanCrypt key storage provider.
 type KeyStoreType int
-
-func (t KeyStoreType) native() (ckalkan.Store, error) {
-	switch t {
-	case PKCS12:
-		return ckalkan.StorePKCS12, nil
-	default:
-		return 0, fmt.Errorf("%w: unknown key store type %d", ErrInvalidInput, t)
-	}
-}
 
 const (
 	// PKCS12 loads a file-system PKCS#12 container.
@@ -61,32 +50,6 @@ type TrustedCertificate struct {
 
 // CertificateType identifies a certificate role in KalkanCrypt's store.
 type CertificateType int
-
-func (t CertificateType) native() (ckalkan.CertType, error) {
-	switch t {
-	case CertificateCA:
-		return ckalkan.CertCA, nil
-	case CertificateIntermediate:
-		return ckalkan.CertIntermediate, nil
-	case CertificateUser:
-		return ckalkan.CertUser, nil
-	default:
-		return 0, fmt.Errorf("%w: unknown certificate type %d", ErrInvalidInput, t)
-	}
-}
-
-func (f CertificateFormat) native() (ckalkan.CertFormat, error) {
-	switch f {
-	case CertificateDER:
-		return ckalkan.CertDER, nil
-	case CertificatePEM:
-		return ckalkan.CertPEM, nil
-	case CertificateBase64:
-		return ckalkan.CertB64, nil
-	default:
-		return 0, fmt.Errorf("%w: unknown certificate format %d", ErrInvalidInput, f)
-	}
-}
 
 const (
 	// CertificateCA marks a root CA certificate.
@@ -172,27 +135,6 @@ func (p Proxy) validate() error {
 	return nil
 }
 
-func (p Proxy) native() ckalkan.ProxyRequest {
-	flags := ckalkan.ProxyOff
-	if !p.Enabled {
-		return ckalkan.ProxyRequest{Flags: flags}
-	}
-
-	flags = ckalkan.ProxyOn
-
-	if p.User != "" || p.Password != "" {
-		flags |= ckalkan.ProxyAuth
-	}
-
-	return ckalkan.ProxyRequest{
-		Flags:    flags,
-		Address:  strings.TrimSpace(p.Address),
-		Port:     strings.TrimSpace(p.Port),
-		User:     p.User,
-		Password: p.Password,
-	}
-}
-
 // LoadKeyStore loads a key container into the client session.
 // After a successful native load, it restores all trusted certificates loaded
 // through this client before allowing another operation to run. If restoration
@@ -210,14 +152,11 @@ func (c *Client) LoadKeyStore(ctx context.Context, store KeyStore) error {
 		return err
 	}
 
-	storage, err := store.Type.native()
-	if err != nil {
-		return err
+	if store.Type != PKCS12 {
+		return fmt.Errorf("%w: unknown key store type %d", ErrInvalidInput, store.Type)
 	}
 
-	path := store.Path
-
-	path, err = validateNativePathString("key store path", path)
+	path, err := validateNativePathString("key store path", store.Path)
 	if err != nil {
 		return err
 	}
@@ -231,7 +170,8 @@ func (c *Client) LoadKeyStore(ctx context.Context, store KeyStore) error {
 	}
 
 	return withBackend(c, ctx, "LoadKeyStore", func(session backend) error {
-		return session.LoadKeyStore(ctx, storage, store.Password, path, store.Alias)
+		store.Path = path
+		return session.LoadKeyStore(ctx, store)
 	})
 }
 
@@ -246,9 +186,8 @@ func (c *Client) LoadTrustedCertificate(ctx context.Context, cert TrustedCertifi
 		return err
 	}
 
-	certType, err := cert.Type.native()
-	if err != nil {
-		return err
+	if cert.Type < CertificateCA || cert.Type > CertificateUser {
+		return fmt.Errorf("%w: unknown certificate type %d", ErrInvalidInput, cert.Type)
 	}
 
 	path := cert.Path
@@ -263,7 +202,7 @@ func (c *Client) LoadTrustedCertificate(ctx context.Context, cert TrustedCertifi
 		}
 
 		return withBackend(c, ctx, "LoadTrustedCertificate", func(session backend) error {
-			return session.LoadTrustedCertificate(ctx, trustedCertificate{path: validatedPath, certType: certType})
+			return session.LoadTrustedCertificate(ctx, trustedCertificate{path: validatedPath, certType: cert.Type})
 		})
 	}
 
@@ -271,9 +210,8 @@ func (c *Client) LoadTrustedCertificate(ctx context.Context, cert TrustedCertifi
 		return fmt.Errorf("%w: trusted certificate data is empty", ErrInvalidInput)
 	}
 
-	format, err := cert.Format.native()
-	if err != nil {
-		return err
+	if cert.Format < CertificateDER || cert.Format > CertificateBase64 {
+		return fmt.Errorf("%w: unknown certificate format %d", ErrInvalidInput, cert.Format)
 	}
 
 	if err := validateBytesSize(cert.Data, "trusted certificate data", c.configuredMaxInputSize()); err != nil {
@@ -282,7 +220,7 @@ func (c *Client) LoadTrustedCertificate(ctx context.Context, cert TrustedCertifi
 
 	return withBackend(c, ctx, "LoadTrustedCertificate", func(session backend) error {
 		// The buffer API identifies certificates by bytes and format, without a role.
-		return session.LoadTrustedCertificate(ctx, trustedCertificate{data: cert.Data, format: format})
+		return session.LoadTrustedCertificate(ctx, trustedCertificate{data: cert.Data, format: cert.Format})
 	})
 }
 
@@ -300,8 +238,8 @@ func (c *Client) SetProxy(ctx context.Context, proxy Proxy) error {
 		return err
 	}
 
-	return withOperations(c, ctx, "SetProxy", func(operations networkSettings) error {
-		if err := operations.SetProxy(proxy.native()); err != nil {
+	return withBackend(c, ctx, "SetProxy", func(ops backend) error {
+		if err := ops.SetProxy(ctx, proxy); err != nil {
 			return err
 		}
 

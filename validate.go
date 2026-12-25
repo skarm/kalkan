@@ -1,13 +1,9 @@
 package kalkan
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"fmt"
 	"time"
-
-	"github.com/skarm/kalkan/ckalkan"
 )
 
 // CertificateValidationMode selects the revocation check for certificate validation.
@@ -24,18 +20,14 @@ const (
 	CertificateValidationOCSP
 )
 
-func (m CertificateValidationMode) native() (ckalkan.ValidationType, error) {
+func (m CertificateValidationMode) validate() error {
 	switch m {
 	case CertificateValidationUnspecified:
-		return 0, fmt.Errorf("%w: certificate validation mode is required", ErrInvalidInput)
-	case CertificateValidationNone:
-		return ckalkan.UseNothing, nil
-	case CertificateValidationCRL:
-		return ckalkan.UseCRL, nil
-	case CertificateValidationOCSP:
-		return ckalkan.UseOCSP, nil
+		return fmt.Errorf("%w: certificate validation mode is required", ErrInvalidInput)
+	case CertificateValidationNone, CertificateValidationCRL, CertificateValidationOCSP:
+		return nil
 	default:
-		return 0, fmt.Errorf("%w: unknown certificate validation mode %d", ErrInvalidInput, m)
+		return fmt.Errorf("%w: unknown certificate validation mode %d", ErrInvalidInput, m)
 	}
 }
 
@@ -62,7 +54,8 @@ type ValidateCertificateRequest struct {
 	// configured OCSP URL.
 	RevocationSource string
 	// CheckTime is the validation time. Zero lets KalkanCrypt use its own
-	// default behavior.
+	// default behavior. The native SDK reserves Unix second zero for its
+	// default, so explicit times in that second return ErrInvalidInput.
 	CheckTime time.Time
 	// ReturnOCSPResponse requests the raw OCSP response from the selected
 	// implementation.
@@ -81,6 +74,19 @@ type CertificateValidation struct {
 	// OCSPResponse contains the raw OCSP response when ReturnOCSPResponse is true.
 	// WithCustomOCSP verifies this response in Go before it returns it.
 	OCSPResponse []byte
+}
+
+// Preserve the distinction between an omitted time and the Unix epoch until
+// the adapter chooses the SDK representation.
+type validationInput struct {
+	certificate []byte
+	explicitDER bool
+	maxSize     int64
+	mode        CertificateValidationMode
+	source      string
+	checkTime   time.Time
+	check       CertificateTimeCheck
+	returnOCSP  bool
 }
 
 // ValidateCertificate validates a certificate chain through KalkanCrypt.
@@ -106,7 +112,7 @@ func (c *Client) ValidateCertificate(ctx context.Context, req ValidateCertificat
 		return nil, err
 	}
 
-	validationType, err := req.Mode.native()
+	err = req.Mode.validate()
 	if err != nil {
 		return nil, err
 	}
@@ -125,42 +131,20 @@ func (c *Client) ValidateCertificate(ctx context.Context, req ValidateCertificat
 		return nil, err
 	}
 
-	checkFlags, err := certificateTimeCheckFlag(req.CertificateTimeCheck)
-	if err != nil {
+	if err := validateTimeCheck(req.CertificateTimeCheck); err != nil {
 		return nil, err
 	}
 
 	if req.Mode == CertificateValidationOCSP && customOCSP {
-		return c.validateCertificateOCSP(ctx, req, cert, revocationSource, checkFlags)
+		return c.validateCertificateOCSP(ctx, req, cert, revocationSource)
 	}
 
-	flags := checkFlags
-	if req.ReturnOCSPResponse {
-		flags |= ckalkan.GetOCSPResponse
-	}
-
-	var checkTimeUnix int64
-	if !req.CheckTime.IsZero() {
-		checkTimeUnix = req.CheckTime.Unix()
-	}
-
-	result, err := withOperationsResult(c, ctx, "ValidateCertificate", func(operations certificateOperations) (ckalkan.ValidateCertificateResult, error) {
-		return operations.X509ValidateCertificate(ckalkan.ValidateCertificateRequest{
-			Certificate:    cert,
-			ValidationType: validationType,
-			ValidationPath: revocationSource,
-			CheckTimeUnix:  checkTimeUnix,
-			Flags:          flags,
+	return withBackendResult(c, ctx, "ValidateCertificate", func(session backend) (*CertificateValidation, error) {
+		return session.ValidateCertificate(ctx, validationInput{
+			certificate: cert, explicitDER: req.Certificate.encoding != EncodingRaw && req.Certificate.encoding != EncodingAuto, maxSize: c.configuredMaxInputSize(), mode: req.Mode, source: revocationSource,
+			checkTime: req.CheckTime, check: req.CertificateTimeCheck, returnOCSP: req.ReturnOCSPResponse,
 		})
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	return &CertificateValidation{
-		Info:         result.Info,
-		OCSPResponse: result.OCSPResponse,
-	}, nil
 }
 
 func (c *Client) revocationSource(req ValidateCertificateRequest) (string, error) {
@@ -226,34 +210,5 @@ func certificateValidationInput(source Source, maxInputSize int64) ([]byte, erro
 		return nil, fmt.Errorf("%w: certificate is empty", ErrInvalidInput)
 	}
 
-	switch source.encoding {
-	case EncodingPEM:
-		cert, err = parseCertificatePEM(cert)
-		if err != nil {
-			return nil, err
-		}
-	case EncodingBase64:
-		der, err := base64.StdEncoding.AppendDecode(nil, bytes.TrimSpace(cert))
-		if err != nil {
-			return nil, fmt.Errorf("%w: certificate base64 input is invalid: %w", ErrInvalidInput, err)
-		}
-
-		if len(der) == 0 {
-			return nil, fmt.Errorf("%w: certificate base64 input decodes to empty DER", ErrInvalidInput)
-		}
-
-		cert = der
-	case EncodingDER:
-		// DER bytes receive a PEM envelope after the switch.
-	case EncodingAuto, EncodingRaw:
-		return cert, nil
-	default:
-		return nil, fmt.Errorf("%w: unknown certificate encoding %d", ErrInvalidInput, source.encoding)
-	}
-
-	if err := validateCertificatePEMInputSize(len(cert), maxInputSize); err != nil {
-		return nil, err
-	}
-
-	return encodeCertificatePEM(cert), nil
+	return decodeCertificate(cert, source.encoding)
 }

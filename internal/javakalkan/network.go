@@ -3,28 +3,20 @@ package javakalkan
 import (
 	"bytes"
 	"context"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/skarm/kalkan/ckalkan"
 )
 
-const maxEvidenceSize int64 = 64 << 20
-
 var (
-	errEndpoint     = errors.New("endpoint rejected")
-	errEvidenceSize = errors.New("input exceeds size limit")
-	errHTTPStatus   = errors.New("HTTP response is not successful")
+	errEndpoint   = errors.New("endpoint rejected")
+	errHTTPStatus = errors.New("HTTP response is not successful")
 )
 
 func safeFetchError(err error) string {
@@ -36,20 +28,12 @@ func safeFetchError(err error) string {
 	case errors.Is(err, errEndpoint):
 		return "endpoint rejected by URL policy (redirects are disabled)"
 	case errors.Is(err, errEvidenceSize):
-		return errEvidenceSize.Error()
+		return "input exceeds size limit"
 	case errors.Is(err, errHTTPStatus):
 		return errHTTPStatus.Error()
 	default:
 		return "network failure"
 	}
-}
-
-func (c *Operation) evidenceLimit() int64 {
-	if c.cfg.MaxInputSize > 0 {
-		return min(c.cfg.MaxInputSize, maxEvidenceSize)
-	}
-
-	return maxEvidenceSize
 }
 
 func (c *Operation) validationURL(raw string) (string, error) {
@@ -153,8 +137,13 @@ func (c *Operation) fetch(method, rawURL string, body []byte) ([]byte, error) {
 	return data, nil
 }
 
-func (c *Operation) configureProxy(req ckalkan.ProxyRequest) error {
-	if req.Flags&ckalkan.ProxyOn == 0 {
+type Proxy struct {
+	Enabled                       bool
+	Address, Port, User, Password string
+}
+
+func (c *Operation) configureProxy(req Proxy) error {
+	if !req.Enabled {
 		c.proxyURL = nil
 		return nil
 	}
@@ -169,74 +158,11 @@ func (c *Operation) configureProxy(req ckalkan.ProxyRequest) error {
 	}
 
 	proxy := &url.URL{Scheme: "http", Host: net.JoinHostPort(strings.Trim(req.Address, "[]"), req.Port)}
-	if req.Flags&ckalkan.ProxyAuth != 0 {
+	if req.User != "" || req.Password != "" {
 		proxy.User = url.UserPassword(req.User, req.Password)
 	}
 
 	c.proxyURL = proxy
 
 	return nil
-}
-
-func (c *Operation) revocationSource(mode, source string) (string, []byte, error) {
-	if source == "" || mode == "none" {
-		return source, nil, nil
-	}
-
-	if mode == "ocsp" || strings.Contains(source, "://") {
-		// Only syntax is checked when configuring the backend. The destination
-		// policy is enforced by fetch, when an operation actually uses the URL.
-		endpoint, err := parseHTTPURL(source)
-		return endpoint, nil, err
-	}
-
-	info, err := os.Stat(source)
-	if err != nil {
-		return "", nil, fmt.Errorf("CRL source: %w", err)
-	}
-
-	paths := []string{source}
-	if info.IsDir() {
-		entries, err := os.ReadDir(source)
-		if err != nil {
-			return "", nil, err
-		}
-
-		paths = nil
-
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				ext := strings.ToLower(filepath.Ext(entry.Name()))
-				if ext == ".crl" || ext == ".pem" || ext == ".der" {
-					paths = append(paths, filepath.Join(source, entry.Name()))
-				}
-			}
-		}
-	}
-
-	if len(paths) == 0 || len(paths) > 256 {
-		return "", nil, fmt.Errorf("%w: CRL source requires 1..256 CRL files", ErrInvalidInput)
-	}
-
-	var bundle []byte
-
-	for _, path := range paths {
-		data, err := c.readEvidenceFile(path)
-		if err != nil {
-			return "", nil, err
-		}
-
-		if !bytes.HasPrefix(bytes.TrimSpace(data), []byte("-----BEGIN")) {
-			data = pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: data})
-		}
-
-		if int64(len(bundle))+int64(len(data))+1 > c.evidenceLimit() {
-			return "", nil, errEvidenceSize
-		}
-
-		bundle = append(bundle, data...)
-		bundle = append(bundle, '\n')
-	}
-
-	return "", bundle, nil
 }

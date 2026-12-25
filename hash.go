@@ -3,17 +3,10 @@ package kalkan
 import (
 	"context"
 	"fmt"
-
-	"github.com/skarm/kalkan/ckalkan"
 )
 
 // HashAlgorithm selects the digest algorithm used by Hash.
 type HashAlgorithm int
-
-func (a HashAlgorithm) native() (ckalkan.HashAlgorithm, error) {
-	name, _, err := digestInfo(a)
-	return ckalkan.HashAlgorithm(name), err
-}
 
 const (
 	// SHA256 selects the SHA-256 digest algorithm.
@@ -88,7 +81,7 @@ func (c *Client) Hash(ctx context.Context, req HashRequest) (*Digest, error) {
 		return nil, fmt.Errorf("%w: hash data is required", ErrInvalidInput)
 	}
 
-	algorithm, err := req.Algorithm.native()
+	_, _, err := digestInfo(req.Algorithm)
 	if err != nil {
 		return nil, err
 	}
@@ -101,18 +94,13 @@ func (c *Client) Hash(ctx context.Context, req HashRequest) (*Digest, error) {
 		return nil, err
 	}
 
-	data, err := req.Data.bytesOrPath()
+	_, err = req.Data.bytesOrPath()
 	if err != nil {
 		return nil, err
 	}
 
-	flags := inputFlag(effectiveEncoding(req.Data, EncodingRaw))
-	if req.Data.file {
-		flags |= ckalkan.InFile
-	}
-
-	digest, err := withOperationsResult(c, ctx, "Hash", func(operations hashOperations) ([]byte, error) {
-		return operations.HashData(algorithm, flags, data)
+	digest, err := withBackendResult(c, ctx, "Hash", func(ops backend) ([]byte, error) {
+		return ops.Hash(ctx, req)
 	})
 	if err != nil {
 		return nil, err
@@ -152,29 +140,12 @@ func (c *Client) SignHash(ctx context.Context, req SignHashRequest) (*CMS, error
 		return nil, err
 	}
 
-	outputFlags, err := cmsOutputFlag(req.OutputFormat)
-	if err != nil {
+	if err := validateSigningOptions(req.OutputFormat, req.CertificateTimeCheck); err != nil {
 		return nil, err
 	}
 
-	flags := ckalkan.SignCMS | outputFlags
-	if req.Timestamp {
-		flags |= ckalkan.WithTimestamp
-	}
-
-	if req.IncludeCertificate {
-		flags |= ckalkan.WithCert
-	}
-
-	checkFlags, err := certificateTimeCheckFlag(req.CertificateTimeCheck)
-	if err != nil {
-		return nil, err
-	}
-
-	flags |= checkFlags
-
-	out, err := withOperationsResult(c, ctx, "SignHash", func(operations hashOperations) ([]byte, error) {
-		return operations.SignHash(req.Alias, flags, req.Digest)
+	out, err := withBackendResult(c, ctx, "SignHash", func(ops backend) ([]byte, error) {
+		return ops.SignHash(ctx, req)
 	})
 	if err != nil {
 		return nil, err
@@ -199,13 +170,13 @@ func validateDigestLength(algorithm HashAlgorithm, digest []byte) error {
 func digestInfo(algorithm HashAlgorithm) (string, int, error) {
 	switch algorithm {
 	case SHA256:
-		return string(ckalkan.SHA256), 32, nil
+		return "sha256", 32, nil
 	case GOST95:
-		return string(ckalkan.GOST95), 32, nil
+		return "Gost34311_95", 32, nil
 	case GOST2015_256:
-		return string(ckalkan.GOST2015_256), 32, nil
+		return "GostR3411_2015_256", 32, nil
 	case GOST2015_512:
-		return string(ckalkan.GOST2015_512), 64, nil
+		return "GostR3411_2015_512", 64, nil
 	default:
 		return "", 0, fmt.Errorf("%w: unknown hash algorithm %d", ErrInvalidInput, algorithm)
 	}

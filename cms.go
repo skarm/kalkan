@@ -3,8 +3,6 @@ package kalkan
 import (
 	"context"
 	"fmt"
-
-	"github.com/skarm/kalkan/ckalkan"
 )
 
 // CertificateTimeCheck controls certificate-time validation during
@@ -47,8 +45,8 @@ type SignCMSRequest struct {
 	Alias string
 	// Data is the payload to sign. The zero-value Source is rejected; use
 	// Bytes(nil) or Bytes([]byte{}) only when an explicit empty payload is
-	// intended. With ExistingSignature, Base64 and PEM payload files are decoded in
-	// memory before signing; raw and DER files are passed directly to the backend.
+	// intended. With ExistingSignature, payload files are read once into
+	// memory before validation and signing. Base64 and PEM are decoded.
 	// PEM append payloads must contain exactly one block.
 	// Without ExistingSignature, an attached CMS supplied as DER, PEM or base64
 	// receives an additional signer. Other PEM payloads are signed as literal text.
@@ -138,77 +136,13 @@ func (c *Client) SignCMS(ctx context.Context, req SignCMSRequest) (*CMS, error) 
 		return nil, err
 	}
 
-	if err := rejectEmbeddedNUL("alias", req.Alias); err != nil {
-		return nil, err
-	}
-
-	if !req.Data.isSet() {
-		return nil, fmt.Errorf("%w: CMS data is required", ErrInvalidInput)
-	}
-
-	if err := validateEncoding(req.Data.encoding); err != nil {
-		return nil, err
-	}
-
-	if err := validateMemorySourceSize(req.Data, "CMS data", c.configuredMaxInputSize()); err != nil {
-		return nil, err
-	}
-
-	data, err := req.Data.bytesOrPath()
+	prepared, err := prepareCMS(ctx, req, c.configuredMaxInputSize())
 	if err != nil {
 		return nil, err
 	}
 
-	outputFlags, err := cmsOutputFlag(req.OutputFormat)
-	if err != nil {
-		return nil, err
-	}
-
-	flags := ckalkan.SignCMS | outputFlags
-	if req.Detached {
-		flags |= ckalkan.DetachedData
-	}
-
-	if req.Timestamp {
-		flags |= ckalkan.WithTimestamp
-	}
-
-	if req.IncludeCertificate {
-		flags |= ckalkan.WithCert
-	}
-
-	checkFlags, err := certificateTimeCheckFlag(req.CertificateTimeCheck)
-	if err != nil {
-		return nil, err
-	}
-
-	flags |= checkFlags
-
-	if req.Data.file {
-		flags |= ckalkan.InFile
-	}
-
-	flags |= inputFlag(effectiveEncoding(req.Data, EncodingRaw))
-
-	existing, err := existingCMSInput(req.ExistingSignature, c.configuredMaxInputSize())
-	if err != nil {
-		return nil, err
-	}
-
-	if len(existing) != 0 {
-		data, flags, err = cmsAppendData(ctx, data, flags, c.configuredMaxInputSize())
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	out, err := withOperationsResult(c, ctx, "SignCMS", func(operations cmsOperations) ([]byte, error) {
-		return operations.SignData(ckalkan.SignDataRequest{
-			Alias:     req.Alias,
-			Flags:     flags,
-			Data:      data,
-			Signature: existing,
-		})
+	out, err := withBackendResult(c, ctx, "SignCMS", func(ops backend) ([]byte, error) {
+		return ops.SignCMS(ctx, prepared)
 	})
 	if err != nil {
 		return nil, err
@@ -256,12 +190,12 @@ func (c *Client) VerifyCMS(ctx context.Context, req VerifyCMSRequest) (*Verifica
 
 	maxInputSize := c.configuredMaxInputSize()
 
-	signature, flags, err := cmsSignatureInput(req.Signature, req.Encoding, maxInputSize)
+	_, encoding, err := cmsSignatureInput(req.Signature, req.Encoding, maxInputSize)
 	if err != nil {
 		return nil, err
 	}
 
-	data, dataFlags, err := cmsDataInput(req.Data, maxInputSize)
+	err = validateCMSData(req.Data, maxInputSize)
 	if err != nil {
 		return nil, err
 	}
@@ -270,64 +204,29 @@ func (c *Client) VerifyCMS(ctx context.Context, req VerifyCMSRequest) (*Verifica
 		return nil, fmt.Errorf("%w: detached CMS data must be an in-memory source; KalkanCrypt accepts a file source only for the CMS signature during verification", ErrInvalidInput)
 	}
 
-	flags |= ckalkan.SignCMS | dataFlags
-
-	if req.Detached {
-		flags |= ckalkan.DetachedData
-	}
-
-	checkFlags, err := certificateTimeCheckFlag(req.CertificateTimeCheck)
-	if err != nil {
+	if err := validateTimeCheck(req.CertificateTimeCheck); err != nil {
 		return nil, err
 	}
 
-	flags |= checkFlags
+	req.Signature = req.Signature.WithEncoding(encoding)
 
-	// Validation already rejected detached data file sources.
-	if req.Signature.file {
-		flags |= ckalkan.InFile
-	}
-
-	result, err := withOperationsResult(c, ctx, "VerifyCMS", func(operations cmsOperations) (ckalkan.VerifyDataResult, error) {
-		return operations.VerifyData(ckalkan.VerifyDataRequest{
-			Alias:     req.Alias,
-			Flags:     flags,
-			Data:      data,
-			Signature: signature,
-			CertID:    req.SignerID,
-		})
+	return withBackendResult(c, ctx, "VerifyCMS", func(session backend) (*Verification, error) {
+		return session.VerifyCMS(ctx, req)
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	return &Verification{
-		Info:       result.VerifyInfo,
-		Data:       result.Data,
-		SignerCert: result.Cert,
-	}, nil
 }
 
-func cmsOutputFlag(format CMSOutputFormat) (ckalkan.Flag, error) {
-	switch format {
-	case CMSOutputDER:
-		return ckalkan.OutDER, nil
-	case CMSOutputBase64:
-		return ckalkan.OutBase64, nil
-	case CMSOutputPEM:
-		return ckalkan.OutPEM, nil
-	default:
-		return 0, fmt.Errorf("%w: unknown CMS output format %d", ErrInvalidInput, format)
+func validateSigningOptions(format CMSOutputFormat, check CertificateTimeCheck) error {
+	if format < CMSOutputDER || format > CMSOutputPEM {
+		return fmt.Errorf("%w: unknown CMS output format %d", ErrInvalidInput, format)
 	}
+
+	return validateTimeCheck(check)
 }
 
-func certificateTimeCheckFlag(check CertificateTimeCheck) (ckalkan.Flag, error) {
-	switch check {
-	case DefaultCertificateTimeCheck:
-		return 0, nil
-	case SkipCertificateTimeCheck:
-		return ckalkan.NoCheckCertTime, nil
-	default:
-		return 0, fmt.Errorf("%w: unknown certificate time check %d", ErrInvalidInput, check)
+func validateTimeCheck(check CertificateTimeCheck) error {
+	if check != DefaultCertificateTimeCheck && check != SkipCertificateTimeCheck {
+		return fmt.Errorf("%w: unknown certificate time check %d", ErrInvalidInput, check)
 	}
+
+	return nil
 }

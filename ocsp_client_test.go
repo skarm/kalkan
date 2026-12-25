@@ -60,13 +60,13 @@ func TestOCSPWithWrappedBackend(t *testing.T) {
 	}
 	// A decorator can forward the backend capabilities without exposing native
 	// implementation fields. Issuer lookup must still use its trust snapshot.
-	validator, ok := client.session.(ocspChainValidator)
+	validator, ok := client.session.(ocspTrustProvider)
 	if !ok {
 		t.Fatal("native backend does not provide chain validation")
 	}
 	client.session = struct {
 		backend
-		ocspChainValidator
+		ocspTrustProvider
 	}{client.session, validator}
 	result, err := client.ValidateCertificate(t.Context(), ValidateCertificateRequest{
 		Certificate: DER(pki.leaf.Raw), Mode: CertificateValidationOCSP, ReturnOCSPResponse: true,

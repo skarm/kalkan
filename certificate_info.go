@@ -4,25 +4,19 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/base64"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/skarm/kalkan/ckalkan"
+	"github.com/skarm/kalkan/internal/certinfo"
 	"github.com/skarm/kalkan/internal/nativebytes"
 )
 
 const maxExtractedSignerCertificates = 64
-
-const (
-	certificatePEMHeader    = "-----BEGIN CERTIFICATE-----\n"
-	certificatePEMFooter    = "-----END CERTIFICATE-----\n"
-	certificatePEMLineWidth = 64
-)
 
 // CertificateInfo contains selected KalkanCrypt certificate properties.
 // Fields retain their zero values if the caller did not request them.
@@ -210,35 +204,6 @@ const CertificateInfoAllFields = CertificateInfoSubject |
 	CertificateInfoSubjectOrganization |
 	CertificateInfoSubjectOrganizationalUnit
 
-type certificateInfoProperty struct {
-	field    CertificateInfoField
-	prop     ckalkan.CertProp
-	optional bool
-}
-
-//nolint:gochecknoglobals // immutable operation metadata avoids rebuilding closure tables per call.
-var certificateInfoProperties = [...]certificateInfoProperty{
-	{field: CertificateInfoSubject, prop: ckalkan.CertPropSubjectDN},
-	{field: CertificateInfoSerialNumber, prop: ckalkan.CertPropCertSN},
-	{field: CertificateInfoValidFrom, prop: ckalkan.CertPropNotBefore},
-	{field: CertificateInfoValidUntil, prop: ckalkan.CertPropNotAfter},
-	{field: CertificateInfoIssuer, prop: ckalkan.CertPropIssuerDN},
-	{field: CertificateInfoPolicy, prop: ckalkan.CertPropPoliciesID},
-	{field: CertificateInfoSubjectCountry, prop: ckalkan.CertPropSubjectCountryName, optional: true},
-	{field: CertificateInfoSubjectSerialNumber, prop: ckalkan.CertPropSubjectSerialNumber, optional: true},
-	{field: CertificateInfoSubjectOrganization, prop: ckalkan.CertPropSubjectOrgName, optional: true},
-	{field: CertificateInfoSubjectOrganizationalUnit, prop: ckalkan.CertPropSubjectOrgUnitName, optional: true},
-	{field: CertificateInfoKeyUsage, prop: ckalkan.CertPropKeyUsage},
-	{field: CertificateInfoExtKeyUsage, prop: ckalkan.CertPropExtKeyUsage},
-	{field: CertificateInfoAuthKeyID, prop: ckalkan.CertPropAuthKeyID},
-	{field: CertificateInfoSubjKeyID, prop: ckalkan.CertPropSubjKeyID},
-	{field: CertificateInfoSignatureAlgorithm, prop: ckalkan.CertPropSignatureAlg},
-	{field: CertificateInfoPublicKey, prop: ckalkan.CertPropPubKey},
-	{field: CertificateInfoOCSPURL, prop: ckalkan.CertPropOCSP, optional: true},
-	{field: CertificateInfoCRLURL, prop: ckalkan.CertPropGetCRL, optional: true},
-	{field: CertificateInfoDeltaCRLURL, prop: ckalkan.CertPropGetDeltaCRL, optional: true},
-}
-
 // X509ExportCertificateFromStore exports the default certificate from
 // the session's key store and parses it as an x509 certificate.
 func (c *Client) X509ExportCertificateFromStore(ctx context.Context) (*x509.Certificate, error) {
@@ -250,19 +215,19 @@ func (c *Client) X509ExportCertificateFromStore(ctx context.Context) (*x509.Cert
 		return nil, err
 	}
 
-	out, err := withOperationsResult(c, ctx, "X509ExportCertificateFromStore", func(operations certificateOperations) ([]byte, error) {
-		return operations.X509ExportCertificateFromStore("", ckalkan.CertDER)
+	return withBackendResult(c, ctx, "X509ExportCertificateFromStore", func(ops backend) (*x509.Certificate, error) {
+		out, err := ops.ExportCertificate(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		cert, err := parseNativeCertificate(out)
+		if err != nil {
+			return nil, fmt.Errorf("kalkan: parse exported certificate: %w", err)
+		}
+
+		return cert, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	cert, err := parseNativeCertificate(out)
-	if err != nil {
-		return nil, fmt.Errorf("kalkan: parse exported certificate: %w", err)
-	}
-
-	return cert, nil
 }
 
 // X509CertificateGetInfo returns the properties selected by
@@ -306,186 +271,22 @@ func (c *Client) X509CertificateGetInfoFields(ctx context.Context, cert *x509.Ce
 		return nil, fmt.Errorf("%w: unknown certificate info fields %#x", ErrInvalidInput, uint64(unknown))
 	}
 
-	if err := validateCertificatePEMInputSize(len(cert.Raw), c.configuredMaxInputSize()); err != nil {
+	limit := c.configuredMaxInputSize()
+	if err := validateBytesSize(cert.Raw, "certificate", limit); err != nil {
 		return nil, err
 	}
 
-	certPEM := c.cachedPEMForCertificate(cert.Raw)
+	query := certificateQuery{der: cert.Raw, fields: fields, limit: limit}
 
-	info := &CertificateInfo{}
-
-	for _, item := range certificateInfoProperties {
-		if fields&item.field == 0 {
-			continue
-		}
-
-		var expectedCode ckalkan.ErrorCode
-		if item.optional {
-			expectedCode = ckalkan.ErrorGetCertProp
-		}
-
-		value, err := withOperationsResult(c, ctx, "X509CertificateGetInfo", func(operations certificateOperations) ([]byte, error) {
-			if certPEM == nil {
-				// Populate only while the open client's gate is held, so Close
-				// cannot finish before a queued call publishes a new cache entry.
-				certPEM = c.cachedPEMForCertificate(cert.Raw)
-				if certPEM == nil {
-					certPEM = c.encodeAndCacheCertificatePEM(cert.Raw)
-				}
-			}
-
-			return operations.X509CertificateGetInfo(certPEM, item.prop)
-		}, expectedCode)
-		if err != nil {
-			if item.optional && isKalkanErrorCode(err, ckalkan.ErrorGetCertProp) {
-				continue
-			}
-
-			return nil, fmt.Errorf("kalkan: get certificate property %v: %w", item.prop, err)
-		}
-
-		if err := applyCertificateInfoProperty(info, item.field, string(nativebytes.BeforeNUL(value))); err != nil {
-			return nil, err
-		}
-	}
-
-	info.applyKazakhstanSubjectDetails()
-
-	return info, nil
-}
-
-type pemCacheEntry struct {
-	der []byte
-	pem []byte
-}
-
-// validateCertificatePEMInputSize checks raw and expanded input sizes before
-// PEM conversion or cache storage.
-// The native C int bound also protects size arithmetic on 32-bit builds.
-func validateCertificatePEMInputSize(derSize int, maxSize int64) error {
-	limit := int64(math.MaxInt32)
-	if maxSize > 0 {
-		limit = min(limit, maxSize)
-	}
-
-	if err := validateInputSize(int64(derSize), "certificate", limit); err != nil {
-		return err
-	}
-
-	return validateInputSize(certificatePEMSize(derSize), "certificate", limit)
-}
-
-// certificatePEMSize excludes the reserved NUL terminator. Use int64 arithmetic
-// so inputs in the native C int range remain safe on 32-bit Go builds.
-func certificatePEMSize(derSize int) int64 {
-	encoded := (int64(derSize) + 2) / 3 * 4
-	lines := (encoded + certificatePEMLineWidth - 1) / certificatePEMLineWidth
-
-	return int64(len(certificatePEMHeader)+len(certificatePEMFooter)) + encoded + lines
-}
-
-func (c *Client) cachedPEMForCertificate(der []byte) []byte {
-	if cached := c.pemCache.Load(); cached != nil && bytes.Equal(cached.der, der) {
-		return cached.pem
-	}
-
-	return nil
-}
-
-func (c *Client) encodeAndCacheCertificatePEM(der []byte) []byte {
-	encoded := encodeCertificatePEM(der)
-	c.pemCache.Store(&pemCacheEntry{
-		der: slices.Clone(der),
-		pem: encoded,
+	return withBackendResult(c, ctx, "X509CertificateGetInfo", func(b backend) (*CertificateInfo, error) {
+		return b.CertificateInfo(ctx, query)
 	})
-
-	return encoded
 }
 
-// encodeCertificatePEM returns PEM with 64-column Base64 lines and a trailing
-// NUL byte outside the logical slice for native C-string consumers.
-func encodeCertificatePEM(der []byte) []byte {
-	const rawChunkSize = certificatePEMLineWidth / 4 * 3
-
-	logicalLen := certificatePEMSize(len(der))
-	out := make([]byte, logicalLen+1)
-	offset := copy(out, certificatePEMHeader)
-
-	for len(der) > 0 {
-		chunkLen := min(len(der), rawChunkSize)
-		chunkEncodedLen := base64.StdEncoding.EncodedLen(chunkLen)
-		base64.StdEncoding.Encode(out[offset:offset+chunkEncodedLen], der[:chunkLen])
-		offset += chunkEncodedLen
-		out[offset] = '\n'
-		offset++
-		der = der[chunkLen:]
-	}
-
-	copy(out[offset:], certificatePEMFooter)
-
-	// Keep a trailing zero outside the logical slice. The Linux native adapter
-	// can pass this internal buffer directly to KalkanCrypt without another
-	// full PEM copy.
-	return out[:logicalLen]
-}
-
-func applyCertificateInfoProperty(info *CertificateInfo, field CertificateInfoField, value string) error {
-	switch field {
-	case CertificateInfoSubject:
-		info.Subject = value
-	case CertificateInfoSerialNumber:
-		info.SerialNumber = value
-	case CertificateInfoValidFrom:
-		parsed, err := parseNativeCertificateTime("notBefore", value)
-		if err != nil {
-			return err
-		}
-
-		info.ValidFrom = parsed
-	case CertificateInfoValidUntil:
-		parsed, err := parseNativeCertificateTime("notAfter", value)
-		if err != nil {
-			return err
-		}
-
-		info.ValidUntil = parsed
-	case CertificateInfoIssuer:
-		info.Issuer = value
-	case CertificateInfoPolicy:
-		info.Policy = value
-		info.Policies = splitNativePropertyValues(value)
-	case CertificateInfoSubjectCountry:
-		info.SubjectCountry = nativePropertyValue(value)
-	case CertificateInfoSubjectSerialNumber:
-		info.SubjectSerialNumber = nativeSubjectAttributes(value)
-	case CertificateInfoSubjectOrganization:
-		info.SubjectOrganization = nativePropertyValue(value)
-	case CertificateInfoSubjectOrganizationalUnit:
-		info.SubjectOrganizationalUnit = nativeSubjectAttributes(value)
-	case CertificateInfoKeyUsage:
-		info.KeyUsage = value
-		info.KeyUsages = splitNativePropertyValues(value)
-	case CertificateInfoExtKeyUsage:
-		info.ExtKeyUsage = value
-		info.ExtKeyUsages = splitNativePropertyValues(value)
-	case CertificateInfoAuthKeyID:
-		info.AuthKeyID = value
-	case CertificateInfoSubjKeyID:
-		info.SubjKeyID = value
-	case CertificateInfoSignatureAlgorithm:
-		info.SignatureAlgorithm = value
-		info.AlgorithmSignCert = value
-	case CertificateInfoPublicKey:
-		info.PublicKey = value
-	case CertificateInfoOCSPURL:
-		info.OCSPURL = value
-	case CertificateInfoCRLURL:
-		info.CRLURL = value
-	case CertificateInfoDeltaCRLURL:
-		info.DeltaCRLURL = value
-	}
-
-	return nil
+type certificateQuery struct {
+	der    []byte
+	fields CertificateInfoField
+	limit  int64
 }
 
 // GetCertFromCMS returns signer certificates from cms.
@@ -500,36 +301,13 @@ func (c *Client) GetCertFromCMS(ctx context.Context, cms Source) ([]*x509.Certif
 		return nil, err
 	}
 
-	value, flags, err := cmsSignatureInput(cms, EncodingDER, c.configuredMaxInputSize())
+	input, err := cmsExtractionInput(ctx, cms, c.configuredMaxInputSize())
 	if err != nil {
 		return nil, err
 	}
 
-	flags |= ckalkan.SignCMS | ckalkan.OutBase64
-
-	if cms.file {
-		// KC_GetCertFromCMS expects CMS contents even when KC_IN_FILE is set.
-		// Read a file once so every signer lookup sees the same container.
-		value, err = readCMSInputFile(ctx, string(value), c.configuredMaxInputSize(), false)
-		if err != nil {
-			return nil, err
-		}
-		if len(value) == 0 {
-			return nil, fmt.Errorf("%w: CMS signature is empty", ErrInvalidInput)
-		}
-	}
-
-	return collectSignerCertificates(ctx, ckalkan.ErrorCertNotFound, func(signID int) ([]byte, error) {
-		var expectedCode ckalkan.ErrorCode
-		if signID > 0 {
-			expectedCode = ckalkan.ErrorCertNotFound
-		}
-
-		return withOperationsResult(c, ctx, "GetCertFromCMS", func(operations cmsOperations) ([]byte, error) {
-			// KC_GetCertFromCMS numbers certificates from 1. Keep the
-			// collection count zero-based so its limit still counts results.
-			return operations.GetCertFromCMS(value, signID+1, flags)
-		}, expectedCode)
+	return withBackendResult(c, ctx, "GetCertFromCMS", func(b backend) ([]*x509.Certificate, error) {
+		return b.CMSCertificates(ctx, input)
 	})
 }
 
@@ -549,25 +327,13 @@ func (c *Client) GetTimeFromSig(ctx context.Context, signature Source) (time.Tim
 		return time.Time{}, err
 	}
 
-	value, flags, err := cmsSignatureInput(signature, EncodingDER, c.configuredMaxInputSize())
+	input, err := cmsExtractionInput(ctx, signature, c.configuredMaxInputSize())
 	if err != nil {
 		return time.Time{}, err
 	}
 
-	if signature.file {
-		// Like KC_GetCertFromCMS, KC_GetTimeFromSig expects CMS contents
-		// rather than a file path, even when KC_IN_FILE is set.
-		value, err = readCMSInputFile(ctx, string(value), c.configuredMaxInputSize(), false)
-		if err != nil {
-			return time.Time{}, err
-		}
-		if len(value) == 0 {
-			return time.Time{}, fmt.Errorf("%w: CMS signature is empty", ErrInvalidInput)
-		}
-	}
-
-	return withOperationsResult(c, ctx, "GetTimeFromSig", func(operations cmsOperations) (time.Time, error) {
-		return operations.GetTimeFromSig(value, flags, 0)
+	return withBackendResult(c, ctx, "GetTimeFromSig", func(ops backend) (time.Time, error) {
+		return ops.CMSTimestamp(ctx, input)
 	})
 }
 
@@ -590,15 +356,8 @@ func (c *Client) GetCertFromXML(ctx context.Context, source Source) ([]*x509.Cer
 
 	value = xmlCertificateInput(value)
 
-	return collectSignerCertificates(ctx, ckalkan.ErrorIDAttrNotFound, func(signID int) ([]byte, error) {
-		var expectedCode ckalkan.ErrorCode
-		if signID > 0 {
-			expectedCode = ckalkan.ErrorIDAttrNotFound
-		}
-
-		return withOperationsResult(c, ctx, "GetCertFromXML", func(operations xmlOperations) ([]byte, error) {
-			return operations.GetCertFromXML(value, signID+1)
-		}, expectedCode)
+	return withBackendResult(c, ctx, "GetCertFromXML", func(b backend) ([]*x509.Certificate, error) {
+		return b.XMLCertificates(ctx, value)
 	})
 }
 
@@ -618,53 +377,9 @@ func (c *Client) GetSigAlgFromXML(ctx context.Context, source Source) (string, e
 		return "", err
 	}
 
-	return withOperationsResult(c, ctx, "GetSigAlgFromXML", func(operations xmlOperations) (string, error) {
-		return operations.GetSigAlgFromXML(value)
+	return withBackendResult(c, ctx, "GetSigAlgFromXML", func(ops backend) (string, error) {
+		return ops.XMLAlgorithm(ctx, value)
 	})
-}
-
-func collectSignerCertificates(ctx context.Context, endCode ckalkan.ErrorCode, fetch func(signID int) ([]byte, error)) ([]*x509.Certificate, error) {
-	var certs []*x509.Certificate
-
-	for signID := 0; ; signID++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-
-		out, err := fetch(signID)
-		if err != nil {
-			if isKalkanErrorCode(err, endCode) {
-				if len(certs) == 0 {
-					return nil, err
-				}
-
-				return certs, nil
-			}
-
-			return nil, err
-		}
-
-		if isEmptyNativeCertificate(out) {
-			if len(certs) == 0 {
-				return nil, fmt.Errorf("%w: signer certificate output is empty", ErrInvalidInput)
-			}
-
-			return certs, nil
-		}
-
-		// The extra lookup at the limit distinguishes exactly the supported
-		// number of certificates from a truncated result.
-		if signID == maxExtractedSignerCertificates {
-			return nil, fmt.Errorf("%w: signer certificate count exceeds %d", ErrInvalidInput, maxExtractedSignerCertificates)
-		}
-
-		cert, err := parseNativeCertificate(out)
-		if err != nil {
-			return nil, fmt.Errorf("kalkan: parse signer certificate %d: %w", signID, err)
-		}
-
-		certs = append(certs, cert)
-	}
 }
 
 // parseNativeCertificate accepts DER, a single CERTIFICATE PEM block, or
@@ -723,10 +438,21 @@ func isEmptyNativeCertificate(data []byte) bool {
 	return data[0] != 0x30 && len(bytes.TrimSpace(nativebytes.BeforeNUL(data))) == 0
 }
 
-func (info *CertificateInfo) applyKazakhstanSubjectDetails() {
-	info.IIN = prefixedNativeAttributeValue(info.SubjectSerialNumber, kzIINPrefix)
-	info.BIN = prefixedNativeAttributeValue(info.SubjectOrganizationalUnit, kzBINPrefix)
+// Attribute values may themselves contain commas or equals signs. Derive
+// identifiers only from the original RDNs, never from SDK display strings.
+func (info *CertificateInfo) applySubjectDetails(subject pkix.Name) {
+	if info.SubjectSerialNumber != "" {
+		info.IIN = certinfo.Identifier(subject.Names, "2.5.4.5", kzIINPrefix)
+	}
 
+	if info.SubjectOrganizationalUnit != "" {
+		info.BIN = certinfo.Identifier(subject.Names, "2.5.4.11", kzBINPrefix)
+	}
+
+	info.applySubjectPolicy()
+}
+
+func (info *CertificateInfo) applySubjectPolicy() {
 	for _, policy := range info.Policies {
 		info.applyKazakhstanPolicy(policy)
 	}
@@ -783,94 +509,4 @@ func inferKazakhstanSubjectType(info *CertificateInfo) CertificateSubjectType {
 	default:
 		return CertificateSubjectUnknown
 	}
-}
-
-func prefixedNativeAttributeValue(value, prefix string) string {
-	for _, attributeValue := range splitNativeAttributeValues(value) {
-		if v, ok := strings.CutPrefix(attributeValue, prefix); ok {
-			return strings.TrimSpace(v)
-		}
-	}
-
-	return ""
-}
-
-func parseNativeCertificateTime(field, value string) (time.Time, error) {
-	raw := nativePropertyValue(value)
-	if raw == "" {
-		return time.Time{}, nil
-	}
-
-	layouts := []string{
-		"02.01.2006 15:04:05 MST",
-		"02.01.2006 15:04:05 -0700",
-		time.RFC3339,
-	}
-
-	for _, layout := range layouts {
-		parsed, err := time.Parse(layout, raw)
-		if err == nil {
-			return parsed, nil
-		}
-	}
-
-	return time.Time{}, fmt.Errorf("%w: certificate %s time %q is not supported", ErrInvalidInput, field, raw)
-}
-
-func splitNativePropertyValues(value string) []string {
-	return splitNativeValues(nativePropertyValue(value), strings.TrimSpace)
-}
-
-func splitNativeAttributeValues(value string) []string {
-	return splitNativeValues(value, nativePropertyValue)
-}
-
-func splitNativeValues(value string, normalize func(string) string) []string {
-	// Split before removing per-attribute labels. The first value may
-	// already be unlabelled while later attributes still contain '='.
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return nil
-	}
-
-	parts := strings.FieldsFunc(value, func(r rune) bool {
-		return r == ',' || r == ';' || r == '\n' || r == '\r'
-	})
-
-	values := make([]string, 0, len(parts))
-	for _, part := range parts {
-		part = normalize(part)
-		if part != "" {
-			values = append(values, part)
-		}
-	}
-
-	return values
-}
-
-// nativeSubjectAttributes removes only the first attribute's optional label.
-// Later labels belong to separate values and must not consume the first one.
-func nativeSubjectAttributes(value string) string {
-	value = strings.TrimSpace(value)
-	if i := strings.IndexAny(value, "=,;\n\r"); i >= 0 && value[i] == '=' {
-		return strings.TrimSpace(value[i+1:])
-	}
-
-	return value
-}
-
-func nativePropertyValue(value string) string {
-	value = strings.TrimSpace(value)
-
-	if _, after, ok := strings.Cut(value, "="); ok {
-		return strings.TrimSpace(after)
-	}
-
-	return value
-}
-
-func isKalkanErrorCode(err error, code ckalkan.ErrorCode) bool {
-	got, ok := ckalkan.ErrorCodeOf(err)
-
-	return ok && got == code
 }

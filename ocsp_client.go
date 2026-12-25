@@ -38,13 +38,12 @@ func (e *OCSPRevokedError) Unwrap() error {
 	return &ckalkan.KalkanError{Code: ckalkan.ErrorCertStatusRevoked}
 }
 
-// ocspChainValidator supplies native chain validation and an optional trust
-// snapshot under the client's call gate. The backend owns the trust state.
-type ocspChainValidator interface {
-	validateCertificateChain(ckalkan.ValidateCertificateRequest, bool) (ckalkan.ValidateCertificateResult, []trustedCertificate, error)
+// ocspTrustProvider supplies issuer candidates under the client's call gate.
+type ocspTrustProvider interface {
+	trustSnapshot() []trustedCertificate
 }
 
-func (c *Client) validateCertificateOCSP(ctx context.Context, req ValidateCertificateRequest, input []byte, endpoint string, flags ckalkan.Flag) (*CertificateValidation, error) {
+func (c *Client) validateCertificateOCSP(ctx context.Context, req ValidateCertificateRequest, input []byte, endpoint string) (*CertificateValidation, error) {
 	certificate, err := parseOCSPCertificate(input)
 	if err != nil {
 		return nil, fmt.Errorf("%w: parse OCSP certificate: %w", ErrInvalidInput, err)
@@ -58,6 +57,13 @@ func (c *Client) validateCertificateOCSP(ctx context.Context, req ValidateCertif
 			return nil, fmt.Errorf("kalkan: OCSP issuer: %w", err)
 		}
 
+		// Custom OCSP follows the native client's expanded input policy.
+		if req.Issuer.encoding != EncodingRaw && req.Issuer.encoding != EncodingAuto {
+			if err := validateCertificatePEMInputSize(len(issuerInput), c.configuredMaxInputSize()); err != nil {
+				return nil, fmt.Errorf("kalkan: OCSP issuer: %w", err)
+			}
+		}
+
 		issuer, err = parseOCSPCertificate(issuerInput)
 		if err != nil {
 			return nil, fmt.Errorf("%w: parse OCSP issuer: %w", ErrInvalidInput, err)
@@ -68,29 +74,23 @@ func (c *Client) validateCertificateOCSP(ctx context.Context, req ValidateCertif
 		}
 	}
 
-	var (
-		trusted       []trustedCertificate
-		checkTimeUnix int64
-	)
-	if !req.CheckTime.IsZero() {
-		checkTimeUnix = req.CheckTime.Unix()
-	}
+	var trusted []trustedCertificate
 
-	// Preserve native chain and certificate-time validation, but never invoke
-	// the vendor's OCSP transport. Snapshot trust while holding its native gate.
-	result, err := withBackendResult(c, ctx, "ValidateCertificate", func(session backend) (ckalkan.ValidateCertificateResult, error) {
-		validator, ok := session.(ocspChainValidator)
+	// Validate the chain without invoking the vendor's OCSP transport.
+	result, err := withBackendResult(c, ctx, "ValidateCertificate", func(session backend) (*CertificateValidation, error) {
+		validator, ok := session.(ocspTrustProvider)
 		if !ok {
-			return ckalkan.ValidateCertificateResult{}, unsupportedOperation("Go OCSP")
+			return nil, unsupportedOperation("Go OCSP")
 		}
 
-		result, snapshot, err := validator.validateCertificateChain(ckalkan.ValidateCertificateRequest{
-			Certificate:   input,
-			CheckTimeUnix: checkTimeUnix, Flags: flags,
-		}, issuer == nil)
-		trusted = snapshot
+		if issuer == nil {
+			trusted = validator.trustSnapshot()
+		}
 
-		return result, err
+		return session.ValidateCertificate(ctx, validationInput{
+			certificate: input, explicitDER: req.Certificate.encoding != EncodingRaw && req.Certificate.encoding != EncodingAuto, maxSize: c.configuredMaxInputSize(), mode: CertificateValidationNone,
+			checkTime: req.CheckTime, check: req.CertificateTimeCheck,
+		})
 	})
 	if err != nil {
 		return nil, err

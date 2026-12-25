@@ -189,7 +189,7 @@ final class TimestampOperations {
         // The provider checks ESSCertID/ESSCertIDv2, issuer/serial, genTime validity
         // and the TSA CMS signature after strict attribute validation.
         token.validate(certificate, PROVIDER);
-        List<X509Certificate> chain =
+        ValidatedChain chain =
                 validation.validateChain(
                         certificate, certificates, false, info.getGenTime(), "TSA certificate");
         validation.checkRevocation(chain);
@@ -203,7 +203,7 @@ final class TimestampOperations {
             throw new Failure(CRYPTO_ERROR, "Unsupported timestamp token version");
         }
 
-        List<SignerInformation> signers = CmsSupport.orderedSigners(cms, token.getEncoded());
+        List<SignerInformation> signers = CmsSupport.orderedSigners(cms, CmsSupport.parseSignedData(token.getEncoded()));
         if (signers.size() != 1) {
             throw new Failure(CRYPTO_ERROR, "Timestamp token must have exactly one signer");
         }

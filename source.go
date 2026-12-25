@@ -3,8 +3,6 @@ package kalkan
 import (
 	"fmt"
 	"strconv"
-
-	"github.com/skarm/kalkan/ckalkan"
 )
 
 // Encoding identifies the format of input bytes or file contents.
@@ -165,18 +163,5 @@ func encodingName(encoding Encoding) string {
 		return "DER"
 	default:
 		return strconv.Itoa(int(encoding))
-	}
-}
-
-func inputFlag(encoding Encoding) ckalkan.Flag {
-	switch encoding {
-	case EncodingBase64:
-		return ckalkan.InBase64
-	case EncodingPEM:
-		return ckalkan.InPEM
-	case EncodingDER:
-		return ckalkan.InDER
-	default:
-		return 0
 	}
 }

@@ -16,14 +16,13 @@ func (c *Client) X509LoadCertificateFromFile(certPath string, certType CertType)
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[x509Context](c, "X509LoadCertificateFromFile")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return err
 	}
 
 	c.clearErrorLocked()
 
-	return c.wrapCodeLocked(ErrorCode(ctx.X509LoadCertificateFromFile(certPath, nativeType)))
+	return c.wrapCodeLocked(ErrorCode(c.ctx.X509LoadCertificateFromFile(certPath, nativeType)))
 }
 
 // X509LoadCertificateFromBuffer loads certificate bytes in format into the
@@ -37,14 +36,13 @@ func (c *Client) X509LoadCertificateFromBuffer(cert []byte, format CertFormat) e
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[x509Context](c, "X509LoadCertificateFromBuffer")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return err
 	}
 
 	c.clearErrorLocked()
 
-	return c.wrapCodeLocked(ErrorCode(ctx.X509LoadCertificateFromBuffer(cert, nativeFormat)))
+	return c.wrapCodeLocked(ErrorCode(c.ctx.X509LoadCertificateFromBuffer(cert, nativeFormat)))
 }
 
 // X509ExportCertificateFromStore returns the stored certificate for alias
@@ -58,13 +56,12 @@ func (c *Client) X509ExportCertificateFromStore(alias string, format CertFormat)
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[x509Context](c, "X509ExportCertificateFromStore")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return nil, err
 	}
 
 	return c.callBufferWithCapacityLocked("X509ExportCertificateFromStore", c.config.outputInitialCapacity(initialCertOutputBuffer), func(capacity int) (kalkancrypt.BufferResult, error) {
-		return ctx.X509ExportCertificateFromStore(alias, nativeFormat, capacity)
+		return c.ctx.X509ExportCertificateFromStore(alias, nativeFormat, capacity)
 	})
 }
 
@@ -79,13 +76,12 @@ func (c *Client) X509CertificateGetInfo(cert []byte, prop CertProp) ([]byte, err
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[x509Context](c, "X509CertificateGetInfo")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return nil, err
 	}
 
 	out, err := c.callBufferWithCapacityLocked("X509CertificateGetInfo", c.config.outputInitialCapacity(initialInfoOutputBuffer), func(capacity int) (kalkancrypt.BufferResult, error) {
-		return ctx.X509CertificateGetInfo(cert, nativeProperty, capacity)
+		return c.ctx.X509CertificateGetInfo(cert, nativeProperty, capacity)
 	})
 	if err != nil {
 		return nil, err
@@ -111,8 +107,7 @@ func (c *Client) X509ValidateCertificate(req ValidateCertificateRequest) (Valida
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[x509Context](c, "X509ValidateCertificate")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return ValidateCertificateResult{}, err
 	}
 
@@ -125,7 +120,7 @@ func (c *Client) X509ValidateCertificate(req ValidateCertificateRequest) (Valida
 	for {
 		c.clearErrorLocked()
 
-		result, err := ctx.X509ValidateCertificate(kalkancrypt.ValidateCertificateCall{
+		result, err := c.ctx.X509ValidateCertificate(kalkancrypt.ValidateCertificateCall{
 			Certificate:    req.Certificate,
 			ValidationType: nativeType,
 			ValidationPath: req.ValidationPath,

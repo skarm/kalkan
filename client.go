@@ -6,10 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 	"time"
-
-	"github.com/skarm/kalkan/ckalkan"
 )
 
 const maxSignerID = int(^uint32(0) >> 1)
@@ -25,13 +22,12 @@ const maxSignerID = int(^uint32(0) >> 1)
 // A Client is safe for concurrent method calls, subject to the callback contract
 // of [Observer]. It must be created with [Open]; its zero value is not initialized.
 type Client struct {
-	mu       sync.Mutex
-	pemCache atomic.Pointer[pemCacheEntry]
-	gate     chan struct{}
-	closing  *closeState
-	session  backend
-	config   runtimeConfig
-	logger   *slog.Logger
+	mu      sync.Mutex
+	gate    chan struct{}
+	closing *closeState
+	session backend
+	config  runtimeConfig
+	logger  *slog.Logger
 }
 
 type closeState struct {
@@ -90,7 +86,6 @@ func (c *Client) CloseContext(ctx context.Context) error {
 
 	session := c.session
 	if session == nil {
-		c.pemCache.Store(nil)
 		c.mu.Unlock()
 
 		return nil
@@ -141,7 +136,6 @@ func (c *Client) closeBackend(ctx context.Context, session backend, gate chan st
 
 		c.mu.Lock()
 		c.session = nil
-		c.pemCache.Store(nil)
 
 		closing.err = err
 		c.mu.Unlock()
@@ -313,8 +307,8 @@ func setupOpenedClient(ctx context.Context, client *Client, cfg config) error {
 		return err
 	}
 
-	if err := withOperations(client, ctx, "Init", func(operations sessionInitializer) error {
-		return operations.Init()
+	if err := withBackend(client, ctx, "Init", func(ops backend) error {
+		return ops.Init(ctx)
 	}); err != nil {
 		return fmt.Errorf("kalkan: initialize backend: %w", err)
 	}
@@ -323,8 +317,8 @@ func setupOpenedClient(ctx context.Context, client *Client, cfg config) error {
 		return err
 	}
 
-	if err := withOperations(client, ctx, "SetTSAURL", func(operations networkSettings) error {
-		return operations.SetTSAURL(cfg.tsaURL)
+	if err := withBackend(client, ctx, "SetTSAURL", func(ops backend) error {
+		return ops.SetTSAURL(ctx, cfg.tsaURL)
 	}); err != nil {
 		return fmt.Errorf("kalkan: configure TSA URL: %w", err)
 	}
@@ -334,8 +328,8 @@ func setupOpenedClient(ctx context.Context, client *Client, cfg config) error {
 	}
 
 	if cfg.proxy != nil {
-		if err := withOperations(client, ctx, "SetProxy", func(operations networkSettings) error {
-			return operations.SetProxy(cfg.proxy.native())
+		if err := withBackend(client, ctx, "SetProxy", func(ops backend) error {
+			return ops.SetProxy(ctx, *cfg.proxy)
 		}); err != nil {
 			return fmt.Errorf("kalkan: configure proxy: %w", err)
 		}
@@ -348,30 +342,6 @@ func setupOpenedClient(ctx context.Context, client *Client, cfg config) error {
 	return nil
 }
 
-// withOperations runs a supported operation under the client call gate.
-// Observations are reported after releasing the gate.
-func withOperations[T any](c *Client, ctx context.Context, operation string, call func(T) error) error {
-	_, err := withOperationsResult(c, ctx, operation, func(operations T) (struct{}, error) {
-		return struct{}{}, call(operations)
-	})
-
-	return err
-}
-
-// withOperationsResult returns a supported operation's result.
-// expectedCodes mark accepted native statuses in diagnostics.
-func withOperationsResult[T, N any](c *Client, ctx context.Context, operation string, call func(N) (T, error), expectedCodes ...ckalkan.ErrorCode) (T, error) {
-	return withBackendResult(c, ctx, operation, func(session backend) (T, error) {
-		capability, ok := session.WithContext(ctx).(N)
-		if !ok {
-			var zero T
-			return zero, unsupportedOperation(operation)
-		}
-
-		return call(capability)
-	}, expectedCodes...)
-}
-
 // withBackend runs a session operation under the client call gate.
 func withBackend(c *Client, ctx context.Context, operation string, call func(backend) error) error {
 	_, err := withBackendResult(c, ctx, operation, func(session backend) (struct{}, error) {
@@ -381,7 +351,7 @@ func withBackend(c *Client, ctx context.Context, operation string, call func(bac
 	return err
 }
 
-func withBackendResult[T any](c *Client, ctx context.Context, operation string, call func(backend) (T, error), expectedCodes ...ckalkan.ErrorCode) (T, error) {
+func withBackendResult[T any](c *Client, ctx context.Context, operation string, call func(backend) (T, error)) (T, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -400,7 +370,10 @@ func withBackendResult[T any](c *Client, ctx context.Context, operation string, 
 		queueWait = time.Since(start)
 	}
 
-	var result T
+	var (
+		result T
+		batch  *callBatch
+	)
 
 	if err == nil {
 		func() {
@@ -409,10 +382,17 @@ func withBackendResult[T any](c *Client, ctx context.Context, operation string, 
 			var nativeStart time.Time
 			if diagnostics {
 				nativeStart = time.Now()
+
+				if recorder, ok := session.(interface{ withObservations(*callBatch) backend }); ok {
+					batch = &callBatch{operation: operation}
+					session = recorder.withObservations(batch)
+				}
 			}
 
-			result, err = call(session)
-			err = session.NormalizeError(err)
+			if err = session.Err(); err == nil {
+				result, err = call(session)
+				err = session.NormalizeError(err)
+			}
 
 			if diagnostics {
 				nativeDuration = time.Since(nativeStart)
@@ -421,7 +401,7 @@ func withBackendResult[T any](c *Client, ctx context.Context, operation string, 
 	}
 
 	if diagnostics {
-		reportOperation(c, ctx, operation, start, queueWait, nativeDuration, err, expectedCodes...)
+		batch.publish(c, ctx, operation, start, queueWait, nativeDuration, err)
 	}
 
 	return result, err

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/skarm/kalkan/ckalkan"
+	"github.com/skarm/kalkan/internal/javakalkan"
 )
 
 func TestEncodeCertificatePEMMatchesStandardLibrary(t *testing.T) {
@@ -41,7 +42,7 @@ func TestEncodeCertificatePEMMatchesStandardLibrary(t *testing.T) {
 }
 
 func TestCachedPEMForCertificateReusesOnlyMatchingDER(t *testing.T) {
-	client := &Client{}
+	client := newNativeBackend(nil)
 	firstDER := bytes.Repeat([]byte{0xab}, 128)
 	if got := client.cachedPEMForCertificate(firstDER); got != nil {
 		t.Fatal("empty cache unexpectedly returned PEM")
@@ -67,7 +68,7 @@ func TestCachedPEMForCertificateReusesOnlyMatchingDER(t *testing.T) {
 }
 
 func TestCachedPEMForCertificateConcurrent(t *testing.T) {
-	client := &Client{}
+	client := newNativeBackend(nil)
 	const workers = 32
 
 	var wait sync.WaitGroup
@@ -107,28 +108,30 @@ func TestCertificateInfoDoesNotCacheClosedClient(t *testing.T) {
 	for _, initialized := range []bool{false, true} {
 		t.Run(strconv.FormatBool(initialized), func(t *testing.T) {
 			client := &Client{}
+			native := newNativeBackend(nil)
 			if initialized {
-				client.session = newNativeBackend(&fakeSDK{certificateGetInfoFunc: func([]byte, ckalkan.CertProp) ([]byte, error) {
+				client.session = native
+				native.sdk = &fakeSDK{certificateGetInfoFunc: func([]byte, ckalkan.CertProp) ([]byte, error) {
 					return []byte("CN=test"), nil
-				}})
+				}}
 				if _, err := client.X509CertificateGetInfoFields(t.Context(), &x509.Certificate{Raw: []byte{1}}, CertificateInfoSubject); err != nil {
 					t.Fatal(err)
 				}
-				if client.pemCache.Load() == nil {
+				if native.pemCache.Load() == nil {
 					t.Fatal("open client did not populate the cache")
 				}
 				if err := client.Close(); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if client.pemCache.Load() != nil {
+			if native.pemCache.Load() != nil {
 				t.Fatal("closed client retained its certificate cache")
 			}
 			_, err := client.X509CertificateGetInfoFields(t.Context(), &x509.Certificate{Raw: make([]byte, 1<<20)}, CertificateInfoSubject)
 			if !errors.Is(err, ErrClosed) {
 				t.Fatalf("certificate info = %v, want ErrClosed", err)
 			}
-			if client.pemCache.Load() != nil {
+			if native.pemCache.Load() != nil {
 				t.Fatal("rejected call populated the certificate cache")
 			}
 		})
@@ -137,10 +140,11 @@ func TestCertificateInfoDoesNotCacheClosedClient(t *testing.T) {
 
 func TestQueuedCertificateInfoCannotRepopulateClosedCache(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		client := &Client{session: newNativeBackend(&fakeSDK{certificateGetInfoFunc: func([]byte, ckalkan.CertProp) ([]byte, error) {
+		native := newNativeBackend(&fakeSDK{certificateGetInfoFunc: func([]byte, ckalkan.CertProp) ([]byte, error) {
 			t.Error("queued certificate request reached the closed library")
 			return nil, nil
-		}})}
+		}})
+		client := &Client{session: native}
 		_, gate, err := client.acquireBackend(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -153,7 +157,7 @@ func TestQueuedCertificateInfoCannotRepopulateClosedCache(t *testing.T) {
 			done <- err
 		}()
 		synctest.Wait()
-		if client.pemCache.Load() != nil {
+		if native.pemCache.Load() != nil {
 			t.Fatal("queued request cached its input before entering the native gate")
 		}
 		ctx, cancel := context.WithCancel(t.Context())
@@ -168,16 +172,17 @@ func TestQueuedCertificateInfoCannotRepopulateClosedCache(t *testing.T) {
 		if err := client.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if client.pemCache.Load() != nil {
+		if native.pemCache.Load() != nil {
 			t.Fatal("queued request retained a cache after Close")
 		}
 	})
 }
 
 func TestCertificateInfoRejectsOversizedInputBeforeCaching(t *testing.T) {
-	client := &Client{config: runtimeConfig{maxInputSize: 1024}}
-	client.encodeAndCacheCertificatePEM([]byte{1})
-	previous := client.pemCache.Load()
+	native := newNativeBackend(&fakeSDK{})
+	client := &Client{session: native, config: runtimeConfig{maxInputSize: 1024}}
+	native.encodeAndCacheCertificatePEM([]byte{1})
+	previous := native.pemCache.Load()
 	cert := &x509.Certificate{Raw: make([]byte, 8<<20)}
 	runtime.GC()
 	var before, after runtime.MemStats
@@ -187,7 +192,7 @@ func TestCertificateInfoRejectsOversizedInputBeforeCaching(t *testing.T) {
 	if !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("oversized input = %v, want ErrInvalidInput", err)
 	}
-	if client.pemCache.Load() != previous {
+	if native.pemCache.Load() != previous {
 		t.Fatal("rejected input replaced the cache")
 	}
 	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 1<<20 {
@@ -206,12 +211,13 @@ func TestCertificateInfoChecksExpandedPEMLimit(t *testing.T) {
 		}
 		return []byte("subject"), nil
 	}}
-	client := &Client{session: newNativeBackend(native), config: runtimeConfig{maxInputSize: int64(len(expectedPEM) - 1)}}
+	session := newNativeBackend(native)
+	client := &Client{session: session, config: runtimeConfig{maxInputSize: int64(len(expectedPEM) - 1)}}
 	cert := &x509.Certificate{Raw: der}
 	if _, err := client.X509CertificateGetInfoFields(context.Background(), cert, CertificateInfoSubject); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("PEM above limit = %v, want ErrInvalidInput", err)
 	}
-	if calls != 0 || client.pemCache.Load() != nil {
+	if calls != 0 || session.pemCache.Load() != nil {
 		t.Fatal("rejected PEM reached the native library or cache")
 	}
 	client.config.maxInputSize = int64(len(expectedPEM))
@@ -229,16 +235,13 @@ func TestCertificateInfoInputSizeRejectsNativeOverflow(t *testing.T) {
 	}
 }
 
-func TestNativeListParsersPreserveDistinctNormalization(t *testing.T) {
+func TestNativeListParserPreservesPropertyValues(t *testing.T) {
 	const input = "values = first ; attr=second, , \n third\rattr= "
 	if got, want := splitNativePropertyValues(input), []string{"first", "attr=second", "third", "attr="}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("property values = %q, want %q", got, want)
 	}
-	if got, want := splitNativeAttributeValues(input), []string{"first", "second", "third"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("attribute values = %q, want %q", got, want)
-	}
-	if splitNativePropertyValues(" \n") != nil || splitNativeAttributeValues(" \n") != nil {
-		t.Fatal("empty property/attribute should produce nil")
+	if splitNativePropertyValues(" \n") != nil {
+		t.Fatal("empty property should produce nil")
 	}
 }
 
@@ -264,6 +267,17 @@ func TestX509ExportCertificateFromStoreParsesDERCertificate(t *testing.T) {
 	}
 	if cert.Subject.CommonName != "store-cert" {
 		t.Fatalf("certificate CN = %q, want store-cert", cert.Subject.CommonName)
+	}
+}
+
+func TestExportObservationIncludesParseFailure(t *testing.T) {
+	client := &Client{session: newNativeBackend(&fakeSDK{
+		exportCertStoreFunc: func(string, ckalkan.CertFormat) ([]byte, error) { return []byte("malformed"), nil },
+	})}
+	var classes []string
+	client.config.observer = func(_ context.Context, o OperationObservation) { classes = append(classes, o.ErrorClass) }
+	if _, err := client.X509ExportCertificateFromStore(t.Context()); !errors.Is(err, ErrInvalidInput) || !reflect.DeepEqual(classes, []string{"invalid_input"}) {
+		t.Fatalf("export error %v, observations %v", err, classes)
 	}
 }
 
@@ -381,7 +395,7 @@ func TestCollectSignerCertificatesBoundaries(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			calls := 0
-			certs, err := collectSignerCertificates(context.Background(), ckalkan.ErrorCertNotFound, func(signID int) ([]byte, error) {
+			certs, err := collectSignerCertificates(context.Background(), nil, ckalkan.ErrorCertNotFound, func(signID int) ([]byte, error) {
 				calls++
 				if signID < test.certificateCount {
 					return der, nil
@@ -411,7 +425,7 @@ func TestCollectSignerCertificatesBoundaries(t *testing.T) {
 }
 
 func TestX509CertificateGetInfoBuildsStructuredInfo(t *testing.T) {
-	der := testCertificateDER(t, "subject-from-cert")
+	der := testSubjectDER(t, pkix.Name{CommonName: "subject-from-cert", SerialNumber: "IIN990106300596", OrganizationalUnit: []string{"BIN230540004989"}})
 	cert, err := x509.ParseCertificate(der)
 	if err != nil {
 		t.Fatalf("parse test certificate: %v", err)
@@ -590,7 +604,7 @@ func TestX509CertificateGetInfoFieldsSelectsProperties(t *testing.T) {
 }
 
 func TestX509CertificateGetInfoFieldsKazakhstanSubject(t *testing.T) {
-	der := testCertificateDER(t, "subject-from-cert")
+	der := testSubjectDER(t, pkix.Name{CommonName: "subject-from-cert", SerialNumber: "IIN990106300596", OrganizationalUnit: []string{"BIN230540004989"}})
 	cert, err := x509.ParseCertificate(der)
 	if err != nil {
 		t.Fatalf("parse test certificate: %v", err)
@@ -830,8 +844,8 @@ func TestCertificateInfoKazakhstanSubject(t *testing.T) {
 		{
 			name: "person_policy",
 			info: CertificateInfo{
-				SubjectSerialNumber: "serialNumber=IIN123456789011",
-				Policies:            []string{string(CertificateSubjectPerson)},
+				IIN:      "123456789011",
+				Policies: []string{string(CertificateSubjectPerson)},
 			},
 			wantIIN:  "123456789011",
 			wantType: CertificateSubjectPerson,
@@ -839,8 +853,8 @@ func TestCertificateInfoKazakhstanSubject(t *testing.T) {
 		{
 			name: "legal_signer_policy",
 			info: CertificateInfo{
-				SubjectSerialNumber:       "serialNumber=IIN990106300596",
-				SubjectOrganizationalUnit: "OU=BIN230540004989",
+				IIN: "990106300596",
+				BIN: "230540004989",
 				Policies: []string{
 					string(CertificateSubjectLegalEntity),
 					string(CertificateRoleSigner),
@@ -854,7 +868,7 @@ func TestCertificateInfoKazakhstanSubject(t *testing.T) {
 		{
 			name: "legal_from_bin",
 			info: CertificateInfo{
-				SubjectOrganizationalUnit: "OU=BIN123456789021",
+				BIN: "123456789021",
 			},
 			wantBIN:  "123456789021",
 			wantType: CertificateSubjectLegalEntity,
@@ -862,7 +876,7 @@ func TestCertificateInfoKazakhstanSubject(t *testing.T) {
 		{
 			name: "person_from_iin",
 			info: CertificateInfo{
-				SubjectSerialNumber: "serialNumber=IIN123456789011",
+				IIN: "123456789011",
 			},
 			wantIIN:  "123456789011",
 			wantType: CertificateSubjectPerson,
@@ -870,7 +884,7 @@ func TestCertificateInfoKazakhstanSubject(t *testing.T) {
 		{
 			name: "roles_dedup",
 			info: CertificateInfo{
-				SubjectOrganizationalUnit: "OU=Sales, OU=BIN123456789021",
+				BIN: "123456789021",
 				Policies: []string{
 					string(CertificateRoleFirstHead),
 					string(CertificateRoleSigner),
@@ -896,8 +910,8 @@ func TestCertificateInfoKazakhstanSubject(t *testing.T) {
 		{
 			name: "person_system_role",
 			info: CertificateInfo{
-				SubjectSerialNumber: "serialNumber=IIN123456789011",
-				Policies:            []string{string(CertificateRolePersonSystem)},
+				IIN:      "123456789011",
+				Policies: []string{string(CertificateRolePersonSystem)},
 			},
 			wantIIN:  "123456789011",
 			wantType: CertificateSubjectPerson,
@@ -918,7 +932,7 @@ func TestCertificateInfoKazakhstanSubject(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			info := tt.info
 
-			info.applyKazakhstanSubjectDetails()
+			info.applySubjectPolicy()
 
 			if info.IIN != tt.wantIIN {
 				t.Fatalf("IIN = %q, want %q", info.IIN, tt.wantIIN)
@@ -1405,6 +1419,11 @@ func TestGetTimeFromSigReadsCMSFileWithinInputLimit(t *testing.T) {
 func testCertificateDER(t *testing.T, commonName string) []byte {
 	t.Helper()
 
+	return testSubjectDER(t, pkix.Name{CommonName: commonName})
+}
+
+func testSubjectDER(t *testing.T, subject pkix.Name) []byte {
+	t.Helper()
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("generate test key: %v", err)
@@ -1412,7 +1431,7 @@ func testCertificateDER(t *testing.T, commonName string) []byte {
 
 	template := &x509.Certificate{
 		SerialNumber:          big.NewInt(123456789),
-		Subject:               pkix.Name{CommonName: commonName},
+		Subject:               subject,
 		NotBefore:             time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
 		NotAfter:              time.Date(2034, 1, 1, 0, 0, 0, 0, time.UTC),
 		KeyUsage:              x509.KeyUsageDigitalSignature,
@@ -1484,5 +1503,49 @@ func TestCMSExtractionRejectsEmptyFile(t *testing.T) {
 		if _, err := client.GetTimeFromSig(t.Context(), File(path)); !errors.Is(err, ErrInvalidInput) {
 			t.Errorf("GetTimeFromSig with limit %d = %v, want ErrInvalidInput", limit, err)
 		}
+	}
+}
+
+func TestNativeCertificateSubjectAndParseObservations(t *testing.T) {
+	c := &Client{session: newNativeBackend(&fakeSDK{certificateGetInfoFunc: func(_ []byte, prop ckalkan.CertProp) ([]byte, error) {
+		if prop == ckalkan.CertPropNotBefore {
+			return []byte("notBefore=bad"), nil
+		}
+		return []byte("OU=Sales, BIN123456789012"), nil
+	}})}
+	var classes []string
+	c.config.observer = func(_ context.Context, o OperationObservation) { classes = append(classes, o.ErrorClass) }
+	cert := &x509.Certificate{Raw: testSubjectDER(t, pkix.Name{OrganizationalUnit: []string{"Sales, BIN123456789012"}})}
+	_, err := c.X509CertificateGetInfoFields(t.Context(), cert, CertificateInfoValidFrom)
+	if !errors.Is(err, ErrInvalidInput) || !reflect.DeepEqual(classes, []string{"none", "invalid_input"}) {
+		t.Fatalf("date error %v, observations %v", err, classes)
+	}
+	info, err := c.X509CertificateGetInfoFields(t.Context(), cert, CertificateInfoSubjectOrganizationalUnit)
+	if err != nil || info.BIN != "" || info.SubjectType != CertificateSubjectUnknown || info.SubjectOrganizationalUnit != "Sales, BIN123456789012" {
+		t.Fatalf("subject: %+v, %v", info, err)
+	}
+}
+
+func TestNativeObservationOnCancellationBetweenProperties(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c := &Client{session: newNativeBackend(&fakeSDK{certificateGetInfoFunc: func(_ []byte, _ ckalkan.CertProp) ([]byte, error) {
+		cancel()
+		return []byte("name"), nil
+	}})}
+	var classes []string
+	c.config.observer = func(_ context.Context, o OperationObservation) {
+		classes = append(classes, o.ErrorClass)
+	}
+	cert := &x509.Certificate{Raw: testCertificateDER(t, "subject")}
+	_, err := c.X509CertificateGetInfoFields(ctx, cert, CertificateInfoSubject|CertificateInfoIssuer)
+	if !errors.Is(err, context.Canceled) || !reflect.DeepEqual(classes, []string{"none", "canceled"}) {
+		t.Fatalf("error %v, observations %v", err, classes)
+	}
+}
+
+func TestSignerCertificateLimitMatchesJavaProtocol(t *testing.T) {
+	if maxExtractedSignerCertificates != javakalkan.MaxCertificates {
+		t.Fatalf("signer limit %d differs from Java protocol limit %d", maxExtractedSignerCertificates, javakalkan.MaxCertificates)
 	}
 }

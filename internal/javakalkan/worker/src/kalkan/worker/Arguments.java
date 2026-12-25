@@ -1,5 +1,8 @@
 package kalkan.worker;
 
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
 
@@ -11,8 +14,27 @@ final class Arguments {
         return text.getBytes(StandardCharsets.UTF_8);
     }
 
-    static String string(byte[] data) {
-        return new String(data, StandardCharsets.UTF_8);
+    private static CharBuffer decode(byte[] data) throws Failure {
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data));
+        } catch (CharacterCodingException e) {
+            throw new Failure(Failure.INVALID_ARGUMENT, "Invalid UTF-8 argument");
+        }
+    }
+
+    static String string(byte[] data) throws Failure {
+        return decode(data).toString();
+    }
+
+    static char[] password(byte[] data) throws Failure {
+        CharBuffer buffer = decode(data);
+        char[] password = new char[buffer.remaining()];
+        buffer.get(password);
+        buffer.rewind();
+        while (buffer.hasRemaining()) {
+            buffer.put('\0');
+        }
+        return password;
     }
 
     static boolean bool(byte[] data) throws Failure {
@@ -36,10 +58,12 @@ final class Arguments {
     }
 
     static Date validationTime(byte[] data) throws Failure {
+        if (data.length == 0) {
+            return null;
+        }
         try {
-            long seconds = Long.parseLong(string(data));
-            return seconds == 0 ? null : new Date(Math.multiplyExact(seconds, 1000L));
-        } catch (NumberFormatException | ArithmeticException e) {
+            return new Date(Long.parseLong(string(data)));
+        } catch (NumberFormatException e) {
             throw new Failure(Failure.INVALID_ARGUMENT, "Invalid certificate validation time");
         }
     }

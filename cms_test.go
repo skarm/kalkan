@@ -7,8 +7,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -145,8 +147,9 @@ func TestSignCMSPassesBase64InputOnlyWhenExplicit(t *testing.T) {
 }
 
 func TestSignCMSForwardsExistingSignatureAsDER(t *testing.T) {
-	existing := []byte("existing CMS")
-	pemData := pem.EncodeToMemory(&pem.Block{Type: "DATA", Bytes: []byte("payload")})
+	existing := readDocumentCMSFixture(t, documentCMSFixtures[0], "attached.der")
+	document := readDocumentCMSFixture(t, documentCMSFixtures[0], "document.txt")
+	pemData := pem.EncodeToMemory(&pem.Block{Type: "DATA", Bytes: document})
 	pemFile := filepath.Join(t.TempDir(), "payload.pem")
 	if err := os.WriteFile(pemFile, pemData, 0o600); err != nil {
 		t.Fatal(err)
@@ -166,10 +169,10 @@ func TestSignCMSForwardsExistingSignatureAsDER(t *testing.T) {
 				flags    ckalkan.Flag
 				wantData []byte
 			}{
-				{"raw", Bytes([]byte("payload")), ckalkan.InDER, []byte("payload")},
-				{"base64", Base64([]byte("cGF5bG9hZA==")), ckalkan.InDER, []byte("payload")},
-				{"PEM", PEM(pemData), ckalkan.InDER, []byte("payload")},
-				{"PEM file", File(pemFile).WithEncoding(EncodingPEM), ckalkan.InDER, []byte("payload")},
+				{"raw", Bytes(document), ckalkan.InDER, document},
+				{"base64", Base64(base64.StdEncoding.AppendEncode(nil, document)), ckalkan.InDER, document},
+				{"PEM", PEM(pemData), ckalkan.InDER, document},
+				{"PEM file", File(pemFile).WithEncoding(EncodingPEM), ckalkan.InDER, document},
 			} {
 				t.Run(payload.name, func(t *testing.T) {
 					native := &fakeSDK{signDataFunc: func(_ string, flags ckalkan.Flag, data, signature []byte) ([]byte, error) {
@@ -817,6 +820,133 @@ func TestVerifyCMSRejectsNativeFlagInjection(t *testing.T) {
 					t.Fatalf("invalid option error = %v, want ErrInvalidInput", err)
 				}
 			})
+		}
+	}
+}
+
+func TestCMSAppendRejectsMismatchBeforeNativeSigning(t *testing.T) {
+	fixture := documentCMSFixtures[0]
+	attached := readDocumentCMSFixture(t, fixture, "attached.der")
+	detached := readDocumentCMSFixture(t, fixture, "detached.der")
+	payload := readDocumentCMSFixture(t, fixture, "document.txt")
+	for _, tc := range []struct {
+		name      string
+		cms, data []byte
+		detached  bool
+	}{
+		{"attached as detached", attached, payload, true},
+		{"detached as attached", detached, payload, false},
+		{"changed content", attached, []byte("other"), false},
+		{"trailing data", append(attached, 0), payload, false},
+		{"not CMS", []byte{0x30, 0}, payload, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &Client{session: newNativeBackend(&fakeSDK{signDataFunc: func(string, ckalkan.Flag, []byte, []byte) ([]byte, error) {
+				t.Fatal("called SignData")
+				return nil, nil
+			}})}
+			_, err := client.SignCMS(t.Context(), SignCMSRequest{Data: Bytes(tc.data), ExistingSignature: DER(tc.cms), Detached: tc.detached})
+			if !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("append: %v", err)
+			}
+		})
+	}
+}
+
+func TestDetachedAppendUsesVerifiedSnapshot(t *testing.T) {
+	fixture := documentCMSFixtures[0]
+	detached := readDocumentCMSFixture(t, fixture, "detached.der")
+	payload := readDocumentCMSFixture(t, fixture, "document.txt")
+	path := filepath.Join(t.TempDir(), "data")
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	verified, signed := false, false
+	rejected := errors.New("mismatched payload")
+	client := &Client{session: newNativeBackend(&fakeSDK{
+		verifyDataFunc: func(req ckalkan.VerifyDataRequest) (ckalkan.VerifyDataResult, error) {
+			if !bytes.Equal(req.Signature, detached) || req.Flags&ckalkan.DetachedData == 0 {
+				t.Fatal("wrong verification input")
+			}
+			if !bytes.Equal(req.Data, payload) {
+				return ckalkan.VerifyDataResult{}, rejected
+			}
+			if err := os.WriteFile(path, []byte("changed"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			verified = true
+			return ckalkan.VerifyDataResult{}, nil
+		},
+		signDataFunc: func(_ string, flags ckalkan.Flag, data, sig []byte) ([]byte, error) {
+			if signed || !verified || !bytes.Equal(sig, detached) || !bytes.Equal(data, payload) || flags&ckalkan.DetachedData == 0 {
+				t.Fatal("unexpected SignData input")
+			}
+			signed = true
+			return []byte("signed"), nil
+		},
+	})}
+	req := SignCMSRequest{Detached: true, Data: File(path), ExistingSignature: DER(detached)}
+	if _, err := client.SignCMS(t.Context(), req); err != nil || !signed {
+		t.Fatalf("valid append: %v", err)
+	}
+	if _, err := client.SignCMS(t.Context(), req); !errors.Is(err, rejected) {
+		t.Fatalf("changed file: %v", err)
+	}
+}
+
+func TestCMSAppendFileLimits(t *testing.T) {
+	payload := []byte("payload")
+	for _, tc := range []struct {
+		encoding Encoding
+		wire     []byte
+	}{
+		{EncodingRaw, payload},
+		{EncodingDER, payload},
+		{EncodingBase64, base64.StdEncoding.AppendEncode(nil, payload)},
+		{EncodingPEM, pem.EncodeToMemory(&pem.Block{Type: "DATA", Bytes: payload})},
+	} {
+		path := filepath.Join(t.TempDir(), "input")
+		if err := os.WriteFile(path, tc.wire, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, src := range []Source{File(path), Bytes(tc.wire)} {
+			src = src.WithEncoding(tc.encoding)
+			got, err := cmsAppendData(t.Context(), src, int64(len(tc.wire)))
+			if err != nil || !bytes.Equal(got.data, payload) {
+				t.Fatalf("boundary %v: %v", tc.encoding, err)
+			}
+			if _, err := cmsAppendData(t.Context(), src, int64(len(tc.wire)-1)); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("oversized %v: %v", tc.encoding, err)
+			}
+		}
+	}
+}
+
+func TestCMSRejectsOversizedFileBeforeReading(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sparse files")
+	}
+	name := filepath.Join(t.TempDir(), "oversize")
+	if err := os.WriteFile(name, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(name, math.MaxInt32+1); err != nil {
+		t.Skipf("sparse file unavailable: %v", err)
+	}
+	for _, limit := range []int64{0, math.MaxInt32 + 10} {
+		c := &Client{}
+		c.config.maxInputSize = limit
+		for _, enc := range []Encoding{EncodingRaw, EncodingDER, EncodingBase64, EncodingPEM} {
+			src := File(name).WithEncoding(enc)
+			if result, err := c.GetCertFromCMS(t.Context(), src); result != nil || !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "file exceeds size limit") {
+				t.Fatalf("GetCertFromCMS %v limit %d: %v", enc, limit, err)
+			}
+			if result, err := c.GetTimeFromSig(t.Context(), src); !result.IsZero() || !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "file exceeds size limit") {
+				t.Fatalf("GetTimeFromSig %v limit %d: %v", enc, limit, err)
+			}
+			if _, err := cmsAppendData(t.Context(), src, limit); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "file exceeds size limit") {
+				t.Fatalf("oversized file %v, limit %d: %v", enc, limit, err)
+			}
 		}
 	}
 }

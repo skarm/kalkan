@@ -24,7 +24,7 @@ var (
 
 // WithJavaProvider selects the Kalkan Java provider instead of a native shared
 // library. Path must be an absolute path to the vendor's provider JAR. Requires
-// a JDK with Java 17 or later. Each client owns one Java child process.
+// Java 17 or later. Each client owns one Java child process.
 // Supports hashes, PKCS12, CMS, ZIP and certificate operations.
 // XML/WS-Security operations additionally require WithJavaXMLLibraries.
 // CMS verification checks revocation through OCSP by default and validates
@@ -35,9 +35,8 @@ func WithJavaProvider(path string) Option {
 }
 
 // WithJavaExecutable sets the Java launcher used with WithJavaProvider.
-// An empty value uses "java" from PATH. A JDK launcher is required because
-// the bootstrap compiles the embedded worker sources through the JDK compiler
-// API in the same JVM. No separate javac executable is required.
+// An empty value uses "java" from PATH. The embedded worker
+// runs on Java 17 or later without a compiler.
 func WithJavaExecutable(path string) Option {
 	return func(c *config) { c.java.executable = path }
 }
@@ -107,7 +106,7 @@ func (c *javaConfig) validate(maxOutputBufferSize int) error {
 
 	if c.revocation != nil {
 		r := *c.revocation
-		if _, err := r.mode.native(); err != nil {
+		if err := r.mode.validate(); err != nil {
 			return err
 		}
 

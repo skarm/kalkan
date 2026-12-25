@@ -2,74 +2,57 @@ package kalkan
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
 	"time"
-
-	"github.com/skarm/kalkan/ckalkan"
 )
 
-// backend owns the SDK session and its trusted certificates.
-// WithContext returns operations used while the client call gate is held.
+// A backend owns one serialized session. Contexts live for one call only.
 type backend interface {
 	Close() error
-	WithContext(context.Context) any
+	Err() error
 	NormalizeError(error) error
-	LoadKeyStore(context.Context, ckalkan.Store, string, string, string) error
+	Init(context.Context) error
+	SetTSAURL(context.Context, string) error
+	SetProxy(context.Context, Proxy) error
+	LoadKeyStore(context.Context, KeyStore) error
 	LoadTrustedCertificate(context.Context, trustedCertificate) error
+	ValidateCertificate(context.Context, validationInput) (*CertificateValidation, error)
+	ExportCertificate(context.Context) ([]byte, error)
+	CertificateInfo(context.Context, certificateQuery) (*CertificateInfo, error)
+	Hash(context.Context, HashRequest) ([]byte, error)
+	SignHash(context.Context, SignHashRequest) ([]byte, error)
+	cmsBackend
+	xmlBackend
+	zipBackend
+}
+
+type cmsBackend interface {
+	SignCMS(context.Context, preparedCMS) ([]byte, error)
+	VerifyCMS(context.Context, VerifyCMSRequest) (*Verification, error)
+	CMSCertificates(context.Context, Source) ([]*x509.Certificate, error)
+	CMSTimestamp(context.Context, Source) (time.Time, error)
+}
+
+type xmlBackend interface {
+	SignXML(context.Context, SignXMLRequest) ([]byte, error)
+	VerifyXML(context.Context, VerifyXMLRequest) (string, error)
+	SignWSSE(context.Context, SignWSSERequest) ([]byte, error)
+	XMLCertificates(context.Context, []byte) ([]*x509.Certificate, error)
+	XMLAlgorithm(context.Context, []byte) (string, error)
+}
+
+type zipBackend interface {
+	SignZIP(context.Context, zipSigningInput) error
+	VerifyZIP(context.Context, VerifyZIPRequest) (string, error)
+	ZIPCertificate(context.Context, ExtractZIPSignerCertificateRequest) ([]byte, error)
 }
 
 type trustedCertificate struct {
 	data     []byte
 	path     string
-	certType ckalkan.CertType
-	format   ckalkan.CertFormat
-}
-
-type sessionInitializer interface {
-	Init() error
-}
-
-type networkSettings interface {
-	SetTSAURL(tsaURL string) error
-	SetProxy(req ckalkan.ProxyRequest) error
-}
-
-type hashOperations interface {
-	HashData(algorithm ckalkan.HashAlgorithm, flags ckalkan.Flag, data []byte) ([]byte, error)
-	SignHash(alias string, flags ckalkan.Flag, hash []byte) ([]byte, error)
-}
-
-type cmsOperations interface {
-	SignData(req ckalkan.SignDataRequest) ([]byte, error)
-	VerifyData(req ckalkan.VerifyDataRequest) (ckalkan.VerifyDataResult, error)
-	GetCertFromCMS(data []byte, signID int, flags ckalkan.Flag) ([]byte, error)
-	GetTimeFromSig(data []byte, flags ckalkan.Flag, sigID int) (time.Time, error)
-}
-
-type xmlOperations interface {
-	SignXML(req ckalkan.SignXMLRequest) ([]byte, error)
-	VerifyXML(alias string, flags ckalkan.Flag, xml []byte) (string, error)
-	SignWSSE(req ckalkan.SignWSSERequest) ([]byte, error)
-	GetCertFromXML(xml []byte, signID int) ([]byte, error)
-	GetSigAlgFromXML(xml []byte) (string, error)
-}
-
-type certificateOperations interface {
-	X509ValidateCertificate(req ckalkan.ValidateCertificateRequest) (ckalkan.ValidateCertificateResult, error)
-	X509ExportCertificateFromStore(alias string, format ckalkan.CertFormat) ([]byte, error)
-	X509CertificateGetInfo(cert []byte, prop ckalkan.CertProp) ([]byte, error)
-	X509LoadCertificateFromBuffer(cert []byte, format ckalkan.CertFormat) error
-	X509LoadCertificateFromFile(certPath string, certType ckalkan.CertType) error
-}
-
-type keyStoreLoader interface {
-	LoadKeyStore(storage ckalkan.Store, password, container, alias string) error
-}
-
-type zipOperations interface {
-	ZipConSign(req ckalkan.ZipConSignRequest) error
-	ZipConVerify(zipFile string, flags ckalkan.Flag) (string, error)
-	GetCertFromZipFile(zipFile string, flags ckalkan.Flag, signID int) ([]byte, error)
+	certType CertificateType
+	format   CertificateFormat
 }
 
 type backendFactory func(config) (backend, error)

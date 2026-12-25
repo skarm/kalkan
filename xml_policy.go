@@ -14,7 +14,7 @@ import (
 
 const (
 	xmlnsSOAP   = soap.EnvelopeNamespace
-	xmlnsSOAP12 = "http://www.w3.org/2003/05/soap-envelope"
+	xmlnsSOAP12 = soap.EnvelopeNamespace12
 	xmlnsWSU    = soap.WSUNamespace
 	xmlnsDSig   = "http://www.w3.org/2000/09/xmldsig#"
 	xmlnsXML    = "http://www.w3.org/XML/1998/namespace"
@@ -222,7 +222,13 @@ type xmlDocumentPreamble struct {
 // SOAP requires expectedID and a strict structural scan.
 // The native verifier handles non-SOAP XML without expectedID.
 func validateXMLVerificationStructure(document []byte, expectedID string) error {
-	if expectedID != "" {
+	return validateXMLStructure(document, expectedID, true)
+}
+
+// Signing and verification share the envelope, body, ID and document policy.
+// Signature-specific requirements apply only after signing.
+func validateXMLStructure(document []byte, expectedID string, signed bool) error {
+	if !signed || expectedID != "" {
 		if err := validateSOAPBodyID(expectedID); err != nil {
 			return err
 		}
@@ -234,6 +240,15 @@ func validateXMLVerificationStructure(document []byte, expectedID string) error 
 	// A BOM elsewhere remains ordinary character data.
 	document = bytes.TrimPrefix(document, []byte{0xef, 0xbb, 0xbf})
 	decoder := xml.NewDecoder(bytes.NewReader(document))
+	// The vendor WSSE fixture declares UTF8. Keep the original signed bytes
+	// and let encoding/xml enforce UTF-8 for both spellings.
+	decoder.CharsetReader = func(label string, input io.Reader) (io.Reader, error) {
+		if strings.EqualFold(label, "UTF8") {
+			return input, nil
+		}
+
+		return nil, fmt.Errorf("unsupported SOAP encoding %q", label)
+	}
 
 	rootElement, preamble, err := scanXMLDocumentRoot(decoder, document)
 	if err != nil {
@@ -287,11 +302,11 @@ func validateXMLVerificationStructure(document []byte, expectedID string) error 
 		return err
 	}
 
-	return validateSOAPVerificationState(state, expectedID)
+	return validateSOAPState(state, expectedID, signed)
 }
 
 func validateXMLVerificationRoot(root xml.Name, expectedID string) (bool, error) {
-	if !isSOAPEnvelope(root) {
+	if !soap.IsEnvelope(root) {
 		if expectedID != "" {
 			return false, fmt.Errorf("%w: ExpectedBodyID requires a SOAP 1.1 or SOAP 1.2 Envelope", ErrInvalidInput)
 		}
@@ -340,20 +355,26 @@ func scanXMLDocumentRoot(decoder *xml.Decoder, document []byte) (xml.StartElemen
 	}
 }
 
-func validateSOAPVerificationState(state soapVerificationState, expectedID string) error {
+func validateSOAPState(state soapVerificationState, expectedID string, signed bool) error {
 	if state.documentElementCount != 1 {
 		return fmt.Errorf("%w: signed XML must contain exactly one document element, got %d", ErrInvalidInput, state.documentElementCount)
 	}
 
-	if state.signatureCount != 1 {
+	// An orphan SignedInfo would be counted alongside the new signature.
+	// Already signed documents are handled by the provider's append policy.
+	if !signed && state.signedInfoCount != state.directSignedInfoCount {
+		return fmt.Errorf("%w: unexpected ds:SignedInfo outside ds:Signature", ErrInvalidInput)
+	}
+
+	if signed && state.signatureCount != 1 {
 		return fmt.Errorf("%w: signed XML must contain exactly one ds:Signature, got %d", ErrInvalidInput, state.signatureCount)
 	}
 
-	if state.signedInfoCount != 1 {
+	if signed && state.signedInfoCount != 1 {
 		return fmt.Errorf("%w: signed XML must contain exactly one ds:SignedInfo, got %d", ErrInvalidInput, state.signedInfoCount)
 	}
 
-	if state.directSignedInfoCount != 1 {
+	if signed && state.directSignedInfoCount != 1 {
 		return fmt.Errorf("%w: the ds:SignedInfo must be a direct child of ds:Signature", ErrInvalidInput)
 	}
 
@@ -373,7 +394,7 @@ func validateSOAPVerificationState(state soapVerificationState, expectedID strin
 		return fmt.Errorf("%w: signed XML SOAP Body must have wsu:Id %q", ErrInvalidInput, expectedID)
 	}
 
-	if state.expectedReferenceCount != 1 {
+	if signed && state.expectedReferenceCount != 1 {
 		return fmt.Errorf("%w: signed XML must contain exactly one direct ds:Reference URI=\"#%s\", got %d", ErrInvalidInput, expectedID, state.expectedReferenceCount)
 	}
 
@@ -658,7 +679,7 @@ func observeXMLVerificationElement(state *soapVerificationState, start xml.Start
 	}
 
 	state.soapBodyCount++
-	if len(ancestors) != 1 || !isSOAPEnvelope(state.root) || start.Name.Space != state.root.Space {
+	if len(ancestors) != 1 || !soap.IsEnvelope(state.root) || start.Name.Space != state.root.Space {
 		return
 	}
 
@@ -666,10 +687,6 @@ func observeXMLVerificationElement(state *soapVerificationState, start xml.Start
 	if hasWSUID(start, expectedID) {
 		state.expectedBodyCount++
 	}
-}
-
-func isSOAPEnvelope(name xml.Name) bool {
-	return name.Local == "Envelope" && (name.Space == xmlnsSOAP || name.Space == xmlnsSOAP12)
 }
 
 func isSOAPBody(name xml.Name) bool {

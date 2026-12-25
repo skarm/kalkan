@@ -2,10 +2,8 @@ package javakalkan
 
 import (
 	"bytes"
-	"context"
 	"encoding/pem"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -32,39 +30,6 @@ func TestPEMInputRequiresExactlyOneBlock(t *testing.T) {
 	}
 }
 
-type cancelingInput struct {
-	cancel context.CancelFunc
-	reads  int
-}
-
-func (r *cancelingInput) Read(p []byte) (int, error) {
-	r.reads++
-	r.cancel()
-	copy(p, "partial data")
-	return len("partial data"), nil
-}
-
-func TestSharedInputLimitsAndCancellation(t *testing.T) {
-	c := New(Config{}).WithContext(t.Context())
-	for _, size := range []int{0, 32, 33} {
-		data, err := c.readInput(bytes.NewReader(bytes.Repeat([]byte{1}, size)), 32)
-		if size > 32 {
-			if !errors.Is(err, ErrInvalidInput) {
-				t.Fatalf("oversize error=%v", err)
-			}
-		} else if err != nil || len(data) != size {
-			t.Fatalf("size=%d got=%d error=%v", size, len(data), err)
-		}
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	c = c.WithContext(ctx)
-	source := &cancelingInput{cancel: cancel}
-	if data, err := c.readInput(source, 1024); !errors.Is(err, context.Canceled) || data != nil || source.reads != 1 {
-		t.Fatalf("partial input escaped cancellation: data=%q err=%v reads=%d", data, err, source.reads)
-	}
-}
-
 func TestFileInputBoundsBeforeBuffering(t *testing.T) {
 	c := New(Config{MaxInputSize: 32}).WithContext(t.Context())
 	path := filepath.Join(t.TempDir(), "input")
@@ -76,10 +41,23 @@ func TestFileInputBoundsBeforeBuffering(t *testing.T) {
 			t.Fatalf("file bound=%v", err)
 		}
 	}
-	if _, err := c.readRegularFile(filepath.Dir(path), 32); !errors.Is(err, ErrInvalidInput) {
+	if _, err := c.readFile(filepath.Dir(path)); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("directory input=%v", err)
 	}
-	if _, err := c.readInput(io.LimitReader(bytes.NewReader(nil), 0), -1); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("invalid bound=%v", err)
+}
+
+func TestPEMOutputBoundary(t *testing.T) {
+	for _, size := range []int{0, 1, 47, 48, 49, 96, 1024} {
+		data := make([]byte, size)
+		expected := pem.EncodeToMemory(&pem.Block{Type: "CMS", Bytes: data})
+		op := New(Config{MaxOutputSize: len(expected)}).WithContext(t.Context())
+		got, err := op.outputBytes("SignCMS", data, SignOptions{Output: PEM})
+		if err != nil || !bytes.Equal(got, expected) {
+			t.Fatalf("size %d: %v", size, err)
+		}
+		op.cfg.MaxOutputSize--
+		if _, err := op.outputBytes("SignCMS", data, SignOptions{Output: PEM}); err == nil {
+			t.Fatalf("accepted oversized PEM for %d", size)
+		}
 	}
 }

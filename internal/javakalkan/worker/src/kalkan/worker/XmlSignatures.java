@@ -1,6 +1,5 @@
 package kalkan.worker;
 
-import static kalkan.worker.CryptoSupport.PROVIDER;
 import static kalkan.worker.XmlDocument.DS;
 import static kalkan.worker.XmlDocument.WSSE;
 import static kalkan.worker.XmlDocument.children;
@@ -17,8 +16,6 @@ import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 
-import java.io.ByteArrayInputStream;
-import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -59,12 +56,12 @@ final class XmlSignatures {
 
     static String canonicalization(int flags) throws Failure {
         return switch (flags) {
-            case 0x01000001 -> CANONICAL_10;
-            case 0x01000002 -> CANONICAL_10 + "#WithComments";
-            case 0x01000004 -> CANONICAL_11;
-            case 0x01000008 -> CANONICAL_11 + "#WithComments";
-            case 0x01000010 -> EXCLUSIVE;
-            case 0x01000020 -> EXCLUSIVE + "WithComments";
+            case Wire.CANONICALIZATION_INCLUSIVE -> CANONICAL_10;
+            case Wire.CANONICALIZATION_INCLUSIVE_WITH_COMMENTS -> CANONICAL_10 + "#WithComments";
+            case Wire.CANONICALIZATION_INCLUSIVE11 -> CANONICAL_11;
+            case Wire.CANONICALIZATION_INCLUSIVE11_WITH_COMMENTS -> CANONICAL_11 + "#WithComments";
+            case Wire.CANONICALIZATION_EXCLUSIVE -> EXCLUSIVE;
+            case Wire.CANONICALIZATION_EXCLUSIVE_WITH_COMMENTS -> EXCLUSIVE + "WithComments";
             default ->
                     throw new Failure(
                             Failure.UNSUPPORTED, "Unsupported XML canonicalization flags");
@@ -308,15 +305,7 @@ final class XmlSignatures {
         } catch (IllegalArgumentException error) {
             throw new Failure(Failure.INVALID_ARGUMENT, "XML certificate is not valid base64");
         }
-        ByteArrayInputStream input = new ByteArrayInputStream(der);
-        X509Certificate certificate =
-                (X509Certificate)
-                        CertificateFactory.getInstance("X.509", PROVIDER)
-                                .generateCertificate(input);
-        if (input.available() != 0) {
-            throw new Failure(Failure.INVALID_ARGUMENT, "XML certificate has trailing data");
-        }
-        return certificate;
+        return CertificateParser.parse(der);
     }
 
     static X509Certificate verifyCryptography(Element element, List<X509Certificate> candidates)

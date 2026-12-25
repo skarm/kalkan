@@ -6,30 +6,28 @@ func (c *Client) Init() error {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[lifecycleContext](c, "Init")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return err
 	}
 
 	c.clearErrorLocked()
 
-	return c.wrapCodeLocked(ErrorCode(ctx.Init()))
+	return c.wrapCodeLocked(ErrorCode(c.ctx.Init()))
 }
 
 // InitDebug invokes KalkanCrypt debug initialization.
 // The native function returns no status.
-// The method reports client or capability errors only.
+// The method reports client state errors only.
 func (c *Client) InitDebug() error {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[lifecycleContext](c, "InitDebug")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return err
 	}
 
 	c.clearErrorLocked()
-	ctx.InitDebug()
+	c.ctx.InitDebug()
 
 	return nil
 }
@@ -40,13 +38,12 @@ func (c *Client) Finalize() error {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[lifecycleContext](c, "Finalize")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return err
 	}
 
 	c.clearErrorLocked()
-	ctx.Finalize()
+	c.ctx.Finalize()
 
 	return nil
 }
@@ -57,30 +54,28 @@ func (c *Client) XMLFinalize() error {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[lifecycleContext](c, "XMLFinalize")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return err
 	}
 
 	c.clearErrorLocked()
-	ctx.XMLFinalize()
+	c.ctx.XMLFinalize()
 
 	return nil
 }
 
 // GetLastError returns the process-global native error code. It returns
-// [ErrorLibraryNotInitialized] when the client or lifecycle capability is unavailable.
+// [ErrorLibraryNotInitialized] when the client is unavailable.
 // Another goroutine's native call may change this diagnostic state.
 func (c *Client) GetLastError() ErrorCode {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[lifecycleContext](c, "GetLastError")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return ErrorLibraryNotInitialized
 	}
 
-	return ErrorCode(ctx.LastError())
+	return ErrorCode(c.ctx.LastError())
 }
 
 // GetLastErrorString returns the native diagnostic retrieval status and text,

@@ -316,7 +316,10 @@ func TestTrustedCertificateOptionSupportsConcurrentOpen(t *testing.T) {
 	}
 }
 
-type keyStoreOnlyNative struct{ loads int }
+type keyStoreOnlyNative struct {
+	nativeSDK // Any unexpected SDK call fails the test.
+	loads     int
+}
 
 func (native *keyStoreOnlyNative) Close() error { return nil }
 func (native *keyStoreOnlyNative) LoadKeyStore(ckalkan.Store, string, string, string) error {

@@ -6,7 +6,6 @@ import static kalkan.worker.Failure.INVALID_ARGUMENT;
 
 import kz.gov.pki.kalkan.asn1.ASN1EncodableVector;
 import kz.gov.pki.kalkan.asn1.ASN1InputStream;
-import kz.gov.pki.kalkan.asn1.ASN1Object;
 import kz.gov.pki.kalkan.asn1.ASN1OctetString;
 import kz.gov.pki.kalkan.asn1.ASN1Set;
 import kz.gov.pki.kalkan.asn1.DERObject;
@@ -23,6 +22,7 @@ import kz.gov.pki.kalkan.jce.provider.cms.CMSSignedData;
 import kz.gov.pki.kalkan.jce.provider.cms.SignerInformation;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -36,16 +36,27 @@ import java.util.Set;
 final class CmsSupport {
     private CmsSupport() {}
 
-    static CMSSignedData parseSignedData(byte[] encoded) throws Exception {
+    static ContentInfo parseSignedData(byte[] encoded) throws Failure {
         try (ASN1InputStream input = new ASN1InputStream(encoded)) {
             ContentInfo content = ContentInfo.getInstance(input.readObject());
-            if (input.readObject() != null
-                    || !CMSObjectIdentifiers.signedData.equals(content.getContentType())) {
+            if (content == null || input.readObject() != null
+                    || !CMSObjectIdentifiers.signedData.equals(content.getContentType())
+                    || content.getContent() == null) {
                 throw new Failure(
                         INVALID_ARGUMENT,
                         "Input must contain exactly one CMS SignedData container");
             }
-            return new CMSSignedData(content);
+            SignedData signed = SignedData.getInstance(content.getContent());
+            if (signed.getEncapContentInfo() == null || signed.getSignerInfos() == null) {
+                throw new Failure(INVALID_ARGUMENT, "Incomplete CMS SignedData");
+            }
+            for (int i = 0; i < signed.getSignerInfos().size(); i++) {
+                SignerInfo.getInstance(signed.getSignerInfos().getObjectAt(i));
+            }
+            return content;
+        } catch (IOException | RuntimeException error) {
+            // The provider uses unchecked exceptions for malformed ASN.1 sequences.
+            throw new Failure(INVALID_ARGUMENT, "Malformed CMS SignedData");
         }
     }
 
@@ -92,7 +103,7 @@ final class CmsSupport {
         return match;
     }
 
-    static List<SignerInformation> orderedSigners(CMSSignedData cms, byte[] encoded)
+    static List<SignerInformation> orderedSigners(CMSSignedData cms, ContentInfo content)
             throws Exception {
         // The SDK returns signers through a HashMap; certificate IDs follow wire order.
         Map<SignerInfo, ArrayDeque<SignerInformation>> indexed = new HashMap<>();
@@ -102,7 +113,6 @@ final class CmsSupport {
                     .add(signer);
         }
 
-        ContentInfo content = ContentInfo.getInstance(ASN1Object.fromByteArray(encoded));
         ASN1Set encodedSigners = SignedData.getInstance(content.getContent()).getSignerInfos();
         List<SignerInformation> ordered = new ArrayList<>();
         for (int index = 0; index < encodedSigners.size(); index++) {

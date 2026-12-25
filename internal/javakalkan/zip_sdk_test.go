@@ -115,6 +115,49 @@ func TestJavaSignZIPWithRepeatedZIPExtension(t *testing.T) {
 	}
 }
 
+func TestJavaZIPOutputThroughSymlinkParent(t *testing.T) {
+	requireJavaValidationProvider(t)
+	pki := newJavaValidationPKI(t, "http://unused.invalid")
+	store := javaValidationKeyStore(t, pki.leaf)
+	input := javaIntegrationFile(t, "payload.txt", []byte("ZIP payload"))
+	for _, mode := range []string{"direct", "atomic"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "actual", "sub")
+			if err := os.MkdirAll(target, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(dir, "link")
+			if err := os.Symlink(target, link); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			options := pki.trust(t)
+			if mode == "atomic" {
+				options = append(options, kalkan.WithAtomicZIPOutput())
+			}
+			client := openJavaIntegrationClient(t, options...)
+			if err := client.LoadKeyStore(t.Context(), kalkan.KeyStore{Path: store, Password: "test-password"}); err != nil {
+				t.Fatal(err)
+			}
+			signed, err := client.SignZIP(t.Context(), kalkan.SignZIPRequest{
+				InputPath: input, OutputPath: link + "/../signed.ZIP",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.VerifyZIP(t.Context(), kalkan.VerifyZIPRequest{Path: signed.Path}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "actual", "signed.zip")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, "signed.zip")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected output in lexical parent: %v", err)
+			}
+		})
+	}
+}
+
 func TestJavaZIPContainers(t *testing.T) {
 	requireJavaValidationProvider(t)
 	pki := newJavaValidationPKI(t, "http://unused.invalid")
@@ -167,11 +210,22 @@ func TestJavaZIPContainers(t *testing.T) {
 		t.Fatal(err)
 	}
 	signedPath := signed.Path
+	nested, err := client.SignZIP(t.Context(), kalkan.SignZIPRequest{InputPath: signedPath + "|", OutputPath: filepath.Join(t.TempDir(), "nested.zip")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(signedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(javaZIPEntries(t, nested.Path)["one.zip"], raw) {
+		t.Fatal("one-file list unpacked a signed archive")
+	}
 	secondStore := javaValidationKeyStore(t, pki.responder)
 	if err := client.LoadKeyStore(t.Context(), kalkan.KeyStore{Path: secondStore, Password: "test-password"}); err != nil {
 		t.Fatal(err)
 	}
-	appended, err := client.SignZIP(t.Context(), kalkan.SignZIPRequest{InputPath: signedPath + "|", OutputPath: filepath.Join(t.TempDir(), "two.zip")})
+	appended, err := client.SignZIP(t.Context(), kalkan.SignZIPRequest{InputPath: signedPath, OutputPath: filepath.Join(t.TempDir(), "two.zip")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,5 +294,49 @@ func TestJavaZIPNativeCompatibility(t *testing.T) {
 	entries := javaZIPEntries(t, path)
 	if !bytes.Equal(entries["java_document.txt"], []byte("abc")) {
 		t.Fatal("native payload changed")
+	}
+}
+
+func TestJavaZIPChecksumErrors(t *testing.T) {
+	requireJavaValidationProvider(t)
+	c := openJavaIntegrationClient(t)
+	loadJavaIntegrationKeyStore(t, c, loadFixtureAssets(t))
+	key, err := c.X509ExportCertificateFromStore(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	w, err := z.CreateHeader(&zip.FileHeader{Name: "foo", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.Write([]byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+	if err = z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	file := javaIntegrationFile(t, "a.zip", bytes.Replace(buf.Bytes(), []byte("payload"), []byte("changed"), 1))
+	check := func(op string, empty bool, err error) {
+		t.Helper()
+		got, keyErr := c.X509ExportCertificateFromStore(t.Context())
+		if keyErr != nil || !got.Equal(key) {
+			t.Fatalf("lost key after %s: %v", op, keyErr)
+		}
+		if !empty || !errors.Is(err, kalkan.ErrInvalidInput) || !errors.Is(err, zip.ErrChecksum) {
+			t.Errorf("%s empty=%t: %v", op, empty, err)
+		}
+	}
+	ctx := t.Context()
+	v, err := c.VerifyZIP(ctx, kalkan.VerifyZIPRequest{Path: file})
+	check("VerifyZIP", v == nil, err)
+	cert, err := c.ExtractZIPSignerCertificate(ctx, kalkan.ExtractZIPSignerCertificateRequest{Path: file, SignerID: 1})
+	check("extract", cert == nil, err)
+	path := filepath.Join(t.TempDir(), "out.zip")
+	out, err := c.SignZIP(ctx, kalkan.SignZIPRequest{InputPath: file, OutputPath: path})
+	check("SignZIP", out == nil, err)
+	if _, err = os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected output: %v", err)
 	}
 }

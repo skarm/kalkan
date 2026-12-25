@@ -1,48 +1,72 @@
 package javakalkan
 
-import (
-	"strconv"
-
-	"github.com/skarm/kalkan/ckalkan"
-)
-
-func (c *Operation) SignXML(req ckalkan.SignXMLRequest) ([]byte, error) {
-	return c.xmlResult("SignXML", 30, []byte(req.Alias), req.XML, []byte(req.SignNodeID),
-		[]byte(req.ParentSignNode), []byte(req.ParentNamespace), xmlFlags(req.Flags), encodeFlag(req.Flags, ckalkan.NoCheckCertTime))
+type XMLRequest struct {
+	Alias, SignNodeID, ParentSignNode, ParentNamespace string
+	XML                                                []byte
+	Canonicalization                                   Canonicalization
+	SkipTime                                           bool
 }
 
-func (c *Operation) VerifyXML(alias string, flags ckalkan.Flag, xml []byte) (string, error) {
-	result, err := c.xmlResult("VerifyXML", 31, []byte(alias), xml, xmlFlags(flags), encodeFlag(flags, ckalkan.NoCheckCertTime))
-	return string(result), err
-}
-
-func (c *Operation) SignWSSE(req ckalkan.SignWSSERequest) ([]byte, error) {
-	return c.xmlResult("SignWSSE", 32, []byte(req.Alias), req.XML, []byte(req.SignNodeID),
-		xmlFlags(req.Flags), encodeFlag(req.Flags, ckalkan.NoCheckCertTime))
-}
-
-func (c *Operation) GetCertFromXML(xml []byte, signID int) ([]byte, error) {
-	return c.xmlResult("GetCertFromXML", 33, xml, []byte(strconv.Itoa(signID)))
-}
-
-func (c *Operation) GetSigAlgFromXML(xml []byte) (string, error) {
-	result, err := c.xmlResult("GetSigAlgFromXML", 34, xml)
-	return string(result), err
-}
-
-func xmlFlags(flags ckalkan.Flag) []byte {
-	return []byte(strconv.FormatInt(int64(flags&^ckalkan.NoCheckCertTime), 10))
-}
-
-func (c *Operation) xmlResult(operation string, opcode int32, args ...[]byte) ([]byte, error) {
-	fields, err := c.call(operation, opcode, 1, args...)
+func (c *Operation) SignXML(req XMLRequest) ([]byte, error) {
+	result, err := wireSignXML{
+		Alias:            req.Alias,
+		XML:              req.XML,
+		NodeID:           req.SignNodeID,
+		Parent:           req.ParentSignNode,
+		Namespace:        req.ParentNamespace,
+		Canonicalization: req.Canonicalization,
+		SkipTime:         req.SkipTime,
+	}.call(c)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := c.checkOutputSize(operation, len(fields[0])); err != nil {
+	return c.decodeSignedXML(req, result, false)
+}
+
+func (c *Operation) VerifyXML(req XMLRequest) (string, error) {
+	result, err := wireVerifyXML{
+		Alias:            req.Alias,
+		XML:              req.XML,
+		Canonicalization: req.Canonicalization,
+		SkipTime:         req.SkipTime,
+	}.call(c)
+
+	return result.Info, err
+}
+
+func (c *Operation) SignWSSE(req XMLRequest) ([]byte, error) {
+	result, err := wireSignWSSE{
+		Alias:            req.Alias,
+		XML:              req.XML,
+		NodeID:           req.SignNodeID,
+		Canonicalization: req.Canonicalization,
+		SkipTime:         req.SkipTime,
+	}.call(c)
+	if err != nil {
 		return nil, err
 	}
 
-	return fields[0], nil
+	return c.decodeSignedXML(req, wireSignXMLReply{XML: result.XML, Previous: "0", Inserted: "0"}, true)
+}
+
+func (c *Operation) XMLCertificates(xml []byte) ([][]byte, error) {
+	reply, err := wireGetCertFromXML{XML: xml}.call(c)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := c.checkCertificates(reply.Certificates...); err != nil {
+		return nil, err
+	}
+
+	return reply.Certificates, nil
+}
+
+func (c *Operation) GetSigAlgFromXML(xml []byte) (string, error) {
+	result, err := wireGetSigAlgFromXML{
+		XML: xml,
+	}.call(c)
+
+	return result.Algorithm, err
 }

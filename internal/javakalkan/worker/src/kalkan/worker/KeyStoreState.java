@@ -3,8 +3,6 @@ package kalkan.worker;
 import static kalkan.worker.CryptoSupport.PROVIDER;
 
 import java.io.InputStream;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.Key;
@@ -38,11 +36,7 @@ final class KeyStoreState {
     }
 
     void loadKeyStore(String path, byte[] passwordBytes, String requestedAlias) throws Exception {
-        char[] password =
-                StandardCharsets.UTF_8
-                        .decode(ByteBuffer.wrap(passwordBytes))
-                        .toString()
-                        .toCharArray();
+        char[] password = Arguments.password(passwordBytes);
         try {
             KeyStore store = KeyStore.getInstance("PKCS12", PROVIDER);
             try (InputStream input = Files.newInputStream(Path.of(path))) {
@@ -51,13 +45,10 @@ final class KeyStoreState {
 
             Map<String, KeyEntry> loaded = readKeys(store, password);
             String chosen = selectAlias(loaded, requestedAlias);
-            if (!requestedAlias.isEmpty() && !loaded.containsKey(requestedAlias)) {
-                loaded.put(requestedAlias, loaded.get(chosen));
-            }
 
             keys.clear();
             keys.putAll(loaded);
-            defaultAlias = requestedAlias.isEmpty() ? chosen : requestedAlias;
+            defaultAlias = chosen;
         } finally {
             Arrays.fill(password, '\0');
         }
@@ -103,14 +94,18 @@ final class KeyStoreState {
                     Failure.INVALID_ARGUMENT,
                     "PKCS12 contains no usable private key and certificate");
         }
-        if (loaded.size() > 1 && !loaded.containsKey(requestedAlias)) {
+        if (!requestedAlias.isEmpty()) {
+            if (!loaded.containsKey(requestedAlias)) {
+                throw new Failure(Failure.INVALID_ARGUMENT, "Unknown PKCS12 key alias");
+            }
+            return requestedAlias;
+        }
+        if (loaded.size() > 1) {
             throw new Failure(
                     Failure.INVALID_ARGUMENT,
                     "PKCS12 contains multiple keys; select an existing alias");
         }
-        return loaded.containsKey(requestedAlias)
-                ? requestedAlias
-                : loaded.keySet().iterator().next();
+        return loaded.keySet().iterator().next();
     }
 
     KeyEntry key(String alias) throws Failure {
@@ -120,11 +115,6 @@ final class KeyStoreState {
                     Failure.INVALID_ARGUMENT, "No private key is loaded for the requested alias");
         }
         return entry;
-    }
-
-    void clear() {
-        keys.clear();
-        defaultAlias = null;
     }
 
     void addCertificates(Set<X509Certificate> result) {
