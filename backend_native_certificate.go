@@ -253,7 +253,23 @@ func (b *nativeBackend) CMSCertificates(ctx context.Context, source Source) ([]*
 	})
 }
 
+func (b *nativeBackend) ExportCertificate(context.Context) (*x509.Certificate, error) {
+	out, err := b.sdk.X509ExportCertificateFromStore("", ckalkan.CertDER)
+	if err != nil {
+		return nil, err
+	}
+
+	cert, err := parseNativeCertificate(out)
+	if err != nil {
+		return nil, fmt.Errorf("kalkan: parse exported certificate: %w", err)
+	}
+
+	return cert, nil
+}
+
 func (b *nativeBackend) XMLCertificates(ctx context.Context, doc []byte) ([]*x509.Certificate, error) {
+	doc = xmlCertificateInput(doc)
+
 	return collectSignerCertificates(ctx, b.batch, ckalkan.ErrorIDAttrNotFound, func(index int) ([]byte, error) {
 		return b.sdk.GetCertFromXML(doc, index+1)
 	})

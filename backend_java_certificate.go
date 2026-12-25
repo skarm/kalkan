@@ -56,7 +56,7 @@ func readJavaProperty(info *CertificateInfo, cert *x509.Certificate, field Certi
 		info.Issuer = cert.Issuer.String()
 		return len(info.Issuer), nil
 	case CertificateInfoSerialNumber:
-		info.SerialNumber = "certificateSerialNumber=" + strings.ToUpper(cert.SerialNumber.Text(16))
+		info.SerialNumber = certinfo.Label("certificateSerialNumber", strings.ToUpper(cert.SerialNumber.Text(16)))
 		return len(info.SerialNumber), nil
 	case CertificateInfoValidFrom:
 		info.ValidFrom = cert.NotBefore.UTC()
@@ -83,27 +83,27 @@ func readJavaProperty(info *CertificateInfo, cert *x509.Certificate, field Certi
 			info.Policies = append(info.Policies, id.String())
 		}
 
-		info.Policy = "certificatePolicies=" + strings.Join(info.Policies, ", ")
+		info.Policy = certinfo.Label("certificatePolicies", strings.Join(info.Policies, ", "))
 
 		return len(info.Policy), nil
 	case CertificateInfoKeyUsage:
 		info.KeyUsages = certinfo.KeyUsages(cert)
-		info.KeyUsage = "keyUsage=" + strings.Join(info.KeyUsages, ", ")
+		info.KeyUsage = certinfo.Label("keyUsage", strings.Join(info.KeyUsages, ", "))
 
 		return len(info.KeyUsage), nil
 	case CertificateInfoExtKeyUsage:
 		usages, err := certinfo.ExtendedKeyUsages(cert)
 		if usages != nil {
 			info.ExtKeyUsages = usages
-			info.ExtKeyUsage = "extendedKeyUsage=" + strings.Join(usages, ", ")
+			info.ExtKeyUsage = certinfo.Label("extendedKeyUsage", strings.Join(usages, ", "))
 		}
 
 		return len(info.ExtKeyUsage), err
 	case CertificateInfoAuthKeyID:
-		info.AuthKeyID = "authorityKeyIdentifier=" + strings.ToUpper(hex.EncodeToString(cert.AuthorityKeyId))
+		info.AuthKeyID = certinfo.Label("authorityKeyIdentifier", strings.ToUpper(hex.EncodeToString(cert.AuthorityKeyId)))
 		return len(info.AuthKeyID), nil
 	case CertificateInfoSubjKeyID:
-		info.SubjKeyID = "subjectKeyIdentifier=" + strings.ToUpper(hex.EncodeToString(cert.SubjectKeyId))
+		info.SubjKeyID = certinfo.Label("subjectKeyIdentifier", strings.ToUpper(hex.EncodeToString(cert.SubjectKeyId)))
 		return len(info.SubjKeyID), nil
 	case CertificateInfoSignatureAlgorithm:
 		name, err := certinfo.SignatureAlgorithm(cert)
@@ -114,10 +114,10 @@ func readJavaProperty(info *CertificateInfo, cert *x509.Certificate, field Certi
 		info.PublicKey = base64.StdEncoding.EncodeToString(cert.RawSubjectPublicKeyInfo)
 		return len(info.PublicKey), nil
 	case CertificateInfoOCSPURL:
-		info.OCSPURL = "OCSP=" + strings.Join(cert.OCSPServer, ", ")
+		info.OCSPURL = certinfo.Label("OCSP", strings.Join(cert.OCSPServer, ", "))
 		return len(info.OCSPURL), nil
 	case CertificateInfoCRLURL:
-		info.CRLURL = "crlDistributionPoints=" + strings.Join(cert.CRLDistributionPoints, ", ")
+		info.CRLURL = certinfo.Label("crlDistributionPoints", strings.Join(cert.CRLDistributionPoints, ", "))
 		return len(info.CRLURL), nil
 	case CertificateInfoDeltaCRLURL:
 		value, err := certinfo.DeltaCRL(cert)
@@ -129,42 +129,14 @@ func readJavaProperty(info *CertificateInfo, cert *x509.Certificate, field Certi
 	}
 }
 
-func (b *javaBackend) CMSCertificates(ctx context.Context, s Source) ([]*x509.Certificate, error) {
-	data, err := b.client.WithContext(ctx).CMSCertificates(javaInput(s))
-	if err != nil {
-		return nil, err
-	}
-
-	return parseJavaCertificates(ctx, data)
+func (b *javaBackend) ExportCertificate(ctx context.Context) (*x509.Certificate, error) {
+	return b.client.WithContext(ctx).ExportCertificate()
 }
 
-func parseJavaCertificates(ctx context.Context, data [][]byte) ([]*x509.Certificate, error) {
-	if len(data) == 0 || len(data) > maxExtractedSignerCertificates {
-		return nil, fmt.Errorf("%w: invalid signer certificate count", ErrInvalidInput)
-	}
-
-	certs := make([]*x509.Certificate, len(data))
-	for i, der := range data {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-
-		cert, err := x509.ParseCertificate(der)
-		if err != nil {
-			return nil, fmt.Errorf("parse signer certificate %d: %w", i, err)
-		}
-
-		certs[i] = cert
-	}
-
-	return certs, nil
+func (b *javaBackend) CMSCertificates(ctx context.Context, s Source) ([]*x509.Certificate, error) {
+	return b.client.WithContext(ctx).CMSCertificates(javaInput(s))
 }
 
 func (b *javaBackend) XMLCertificates(ctx context.Context, doc []byte) ([]*x509.Certificate, error) {
-	data, err := b.client.WithContext(ctx).XMLCertificates(doc)
-	if err != nil {
-		return nil, err
-	}
-
-	return parseJavaCertificates(ctx, data)
+	return b.client.WithContext(ctx).XMLCertificates(doc)
 }

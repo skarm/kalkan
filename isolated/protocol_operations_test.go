@@ -306,6 +306,7 @@ func TestDispatchRejectsMalformedRequestsAndPreservesOperationErrors(t *testing.
 	}{
 		{"Unknown", nullPayload()},
 		{"Hash", wirePayload{metadata: valid.metadata}}, // Reference to a missing block.
+		{"Hash", wirePayload{metadata: valid.metadata, blocks: append(valid.blocks, binaryBlock{})}},
 		{"Hash", wirePayload{metadata: append(bytes.Clone(valid.metadata), 0), blocks: valid.blocks}},
 		{"SetProxy", wirePayload{metadata: []byte{255}}}, // Invalid boolean.
 		{"X509ExportCertificateFromStore", wirePayload{metadata: []byte{0}}},
@@ -402,9 +403,24 @@ func TestDecodeResultRejectsMalformedResponses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	payload.blocks = append(payload.blocks, binaryBlock{})
+	if err := decodeResult("Hash", payload, new(*kalkan.Digest)); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("unused result block: %v", err)
+	}
 	payload.blocks = nil
 	if err := decodeResult("Hash", payload, new(*kalkan.Digest)); !errors.Is(err, ErrProtocol) {
 		t.Fatalf("missing result block: %v", err)
+	}
+}
+
+func TestDecodeResultRejectsAliasedBlocks(t *testing.T) {
+	payload, err := encodeResult([][]byte{{1}, {2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.BigEndian.PutUint32(payload.metadata[8:], 1)
+	if err := decodeResult(opGetCertFromCMS, payload, new([][]byte)); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("repeated block reference: %v", err)
 	}
 }
 

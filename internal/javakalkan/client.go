@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/url"
 	"os"
@@ -55,8 +54,8 @@ type Config struct {
 	MaxInputSize     int64
 	MaxOutputSize    int
 	RevocationMode   RevocationMode
-	RevocationSource string
-	ValidateURL      func(string) (string, error)
+	RevocationSource RevocationSource
+	ValidateURL      func(*url.URL) error
 }
 
 // Client owns the persistent Java process. Calls and Close are serialized by
@@ -103,6 +102,11 @@ func (c *Operation) Init() error {
 	}
 
 	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+
+	local, err := c.localCRLs(c.cfg.RevocationSource.Path)
+	if err != nil {
 		return err
 	}
 
@@ -177,7 +181,9 @@ func (c *Operation) Init() error {
 	// prevent exec.Cmd.Wait from closing a reader while a reply is drained.
 	c.cmd = exec.Command(launcher, "-cp", strings.Join(append([]string{jar}, classpath...), string(os.PathListSeparator)), "kalkan.worker.Main", strconv.FormatBool(len(c.cfg.XMLLibraries) != 0)) //nolint:noctx // Operation contexts terminate the session below.
 
-	c.cmd.Stdin, c.cmd.Stdout, c.cmd.Stderr = childInput, childOutput, io.Discard
+	// Leave Stderr nil to discard it via the null device. A copy pipe would
+	// keep Wait (and Close) blocked if a launcher descendant inherited it.
+	c.cmd.Stdin, c.cmd.Stdout = childInput, childOutput
 	if err := c.cmd.Start(); err != nil {
 		c.cmd = nil
 		return fmt.Errorf("kalkan java: start Java: %w", err)
@@ -205,14 +211,9 @@ func (c *Operation) Init() error {
 		mode = RevocationModeOCSP
 	}
 
-	source, local, err := c.revocationSource(mode, c.cfg.RevocationSource)
-	if err != nil {
-		return err
-	}
-
 	_, err = wireConfigureRevocation{
 		Mode:      mode,
-		Source:    source,
+		Source:    c.cfg.RevocationSource.Endpoint,
 		LocalCRLs: local,
 	}.call(c)
 
@@ -264,6 +265,15 @@ func (c *Client) Err() error {
 }
 
 func (c *Client) fail(err error) error {
+	c.abort()
+	return errors.Join(ErrWorkerFailed, err)
+}
+
+func (c *Client) abort() {
+	if c.failed {
+		return
+	}
+
 	c.failed = true
 
 	if c.cmd != nil && c.cmd.Process != nil {
@@ -277,8 +287,6 @@ func (c *Client) fail(err error) error {
 	if c.output != nil {
 		_ = c.output.Close()
 	}
-
-	return errors.Join(ErrWorkerFailed, err)
 }
 
 type workerReply struct {
@@ -320,24 +328,8 @@ func (c *Operation) call(operation request) ([][]byte, error) {
 		}
 	}
 
-	done := make(chan workerReply, 1)
-
-	go func() { values, err := c.exchange(operation); done <- workerReply{values, err} }()
-
-	var result workerReply
-	select {
-	case result = <-done:
-	case <-c.ctx.Done():
-		err := c.ctx.Err()
-		_ = c.fail(err)
-
-		<-done
-
-		return nil, err
-	}
-
-	if err := c.ctx.Err(); err != nil {
-		_ = c.fail(err)
+	result, err := c.waitReply(operation)
+	if err != nil {
 		return nil, err
 	}
 
@@ -374,4 +366,48 @@ func (c *Operation) call(operation request) ([][]byte, error) {
 	}
 
 	return result.fields, nil
+}
+
+// A launcher can exit while a descendant retains a pipe. Stop both IPC and
+// any HTTP callback on exit, then wait until borrowed request bytes are free.
+func (c *Operation) waitReply(operation request) (workerReply, error) {
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel()
+
+	done := make(chan workerReply, 1)
+
+	go func() {
+		values, err := c.WithContext(ctx).exchange(operation)
+		done <- workerReply{values, err}
+	}()
+
+	select {
+	case result := <-done:
+		if err := c.ctx.Err(); err != nil {
+			c.abort()
+			return workerReply{}, err
+		}
+
+		return result, nil
+	case <-c.exited:
+	case <-c.ctx.Done():
+	}
+
+	cancel()
+
+	return c.interruptExchange(done)
+}
+
+// A provider startup failure writes its final Java error and exits.
+// Keep any complete reply even if Wait wins the race with delivery.
+func (c *Operation) interruptExchange(done <-chan workerReply) (workerReply, error) {
+	c.abort()
+
+	result := <-done
+
+	if err := c.ctx.Err(); err != nil {
+		return workerReply{}, err
+	}
+
+	return result, nil
 }

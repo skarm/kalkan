@@ -630,3 +630,38 @@ func TestValidateCertificateOCSPGOST2015Digest256(t *testing.T) {
 		})
 	}
 }
+
+func TestOCSPIssuerLookupCancellationAndFileLimits(t *testing.T) {
+	pki := newTestOCSPPKI(t)
+	dir := t.TempDir()
+	oversized := filepath.Join(dir, "large.pem")
+	data := append(encodeCertificatePEM(pki.ca.Raw), bytes.Repeat([]byte(" "), kalkanOCSPMaxResponseBytes)...)
+	if err := os.WriteFile(oversized, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "issuer.der")
+	if err := os.WriteFile(path, pki.ca.Raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files := []trustedCertificate{{path: path}}
+	size := int64(len(pki.ca.Raw))
+	if _, err := findOCSPIssuer(t.Context(), pki.leaf, files, size-1); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("issuer above configured limit: %v", err)
+	}
+	if issuer, err := findOCSPIssuer(t.Context(), pki.leaf, files, size); err != nil || !issuer.Equal(pki.ca) {
+		t.Fatalf("issuer at configured limit: %v", err)
+	}
+	candidates := []trustedCertificate{{path: dir}, {path: oversized}, {data: pki.ca.Raw}}
+	if _, err := findOCSPIssuer(t.Context(), pki.leaf, candidates[:2], 0); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid files: %v", err)
+	}
+	issuer, err := findOCSPIssuer(t.Context(), pki.leaf, candidates, 0)
+	if err != nil || !issuer.Equal(pki.ca) {
+		t.Fatalf("valid candidate after skipped files: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := findOCSPIssuer(ctx, pki.leaf, candidates, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled lookup: %v", err)
+	}
+}

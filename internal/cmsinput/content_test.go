@@ -1,7 +1,9 @@
 package cmsinput
 
 import (
+	"bytes"
 	"encoding/asn1"
+	"errors"
 	"testing"
 )
 
@@ -65,7 +67,7 @@ func TestEmptyAttachedContentIsPresent(t *testing.T) {
 			t.Fatal("mismatch accepted")
 		}
 		for i := range der {
-			if _, err := Content(der[:i]); err == nil {
+			if _, err := parse(der[:i], signingDER); err == nil {
 				t.Fatalf("accepted prefix %d", i)
 			}
 		}
@@ -152,6 +154,73 @@ func TestVerifiedStreamingBER(t *testing.T) {
 	} {
 		if _, err := VerifiedContent(bad); err == nil {
 			t.Fatal("accepted malformed or excessively nested content")
+		}
+	}
+}
+
+func TestImplicitAppendClassification(t *testing.T) {
+	for _, ordinary := range [][]byte{nil, []byte("ordinary"), {48, 3, 2, 1, 1}} {
+		if _, data, err := ImplicitAppend(ordinary); err != nil || data != nil {
+			t.Fatalf("ordinary input: %x %v", data, err)
+		}
+	}
+	for _, payload := range [][]byte{{}, []byte("payload")} {
+		der := testEnvelope(t, payload)
+		doc, data, err := ImplicitAppend(der)
+		if err != nil || data == nil || !bytes.Equal(data, payload) || doc.count != 1 {
+			t.Fatalf("attached: %x %v", data, err)
+		}
+		for _, badOID := range []string{"\x80" + oidData[1:], oidData[:8] + "\x81"} {
+			bad := bytes.Replace(der, []byte(oidData), []byte(badOID), 1)
+			if _, _, err := ImplicitAppend(bad); err == nil || errors.Is(err, ErrUnsupportedAppend) {
+				t.Fatalf("bad OID: %v", err)
+			}
+			if CheckAttached(bad) == nil {
+				t.Fatal("malformed OID accepted")
+			}
+		}
+		overflow := append([]byte{0x30, 0x88, 0x80, 0, 0, 0, 0, 0, 0, 0}, der[2:]...)
+		if _, _, err := ImplicitAppend(overflow); err == nil || errors.Is(err, ErrUnsupportedAppend) {
+			t.Fatalf("overflowing length: %v", err)
+		}
+		for end := 13; end < len(der); end++ {
+			if _, _, err := ImplicitAppend(der[:end]); err == nil || errors.Is(err, ErrUnsupportedAppend) {
+				t.Fatalf("truncated at %d: %v", end, err)
+			}
+		}
+	}
+	if _, _, err := ImplicitAppend(testEnvelope(t, nil)); err == nil {
+		t.Fatal("detached CMS selected implicit append")
+	}
+}
+
+func TestBERLengthsAtEveryLevel(t *testing.T) {
+	// Padded lengths for OIDs, version, fields and primitive segments inside
+	// indefinite wrappers exercise both the scanner and the field decoder.
+	wrap := func(tag byte, data ...[]byte) []byte {
+		body := bytes.Join(data, nil)
+		return append([]byte{tag, 0x82, 0, byte(len(body))}, body...)
+	}
+	for _, octets := range [][]byte{wrap(4, []byte("a\x00\x00b")), wrap(0x24, wrap(4, []byte("a\x00\x00")), wrap(4, []byte("b")))} {
+		content := wrap(48, wrap(6, []byte(oidData)), wrap(0xa0, octets))
+		signed := wrap(48, wrap(2, []byte{1}), wrap(49), content, wrap(49, wrap(48, wrap(2, []byte{1}))))
+		body := bytes.Join([][]byte{wrap(6, []byte(oidSignedData)), wrap(0xa0, signed)}, nil)
+		for _, encoded := range [][]byte{wrap(48, body), append(append([]byte{48, 128}, body...), 0, 0)} {
+			got, err := VerifiedContent(encoded)
+			if err != nil || string(got) != "a\x00\x00b" || CheckAttached(encoded) != nil {
+				t.Fatalf("content=%x err=%v", got, err)
+			}
+			if _, _, err := ImplicitAppend(encoded); !errors.Is(err, ErrUnsupportedAppend) {
+				t.Fatalf("implicit append: %v", err)
+			}
+			if _, err := BeforeSigning(encoded, got, false); !errors.Is(err, ErrUnsupportedAppend) {
+				t.Fatalf("explicit append: %v", err)
+			}
+		}
+	}
+	for _, invalid := range [][]byte{{4, 128, 0, 0}, {48, 255}, {48, 130, 0}, {48, 129, 1}, {48, 136, 128, 0, 0, 0, 0, 0, 0, 0}, {48, 128, 4, 130, 255, 255, 0, 0}} {
+		if _, _, ok := berValue(invalid); ok {
+			t.Errorf("accepted %x", invalid)
 		}
 	}
 }

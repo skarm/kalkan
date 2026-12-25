@@ -4,22 +4,39 @@ import (
 	"crypto/x509"
 	"encoding/asn1"
 	"errors"
+	"fmt"
 )
 
-// Decode provider results before they leave the session. A malformed success
-// response is a protocol failure, not a recoverable input error.
-func (c *Operation) checkCertificates(certs ...[]byte) error {
-	if len(certs) == 0 {
-		return c.fail(errors.New("empty certificate reply"))
+// A broken envelope violates the wire contract. A provider certificate
+// whose extensions Go cannot interpret is a recoverable document error.
+func (c *Operation) decodeCertificates(encoded [][]byte, parse func([]byte) (*x509.Certificate, error)) ([]*x509.Certificate, error) {
+	if len(encoded) == 0 || len(encoded) > wireMaxCertificates {
+		return nil, c.fail(errors.New("invalid certificate count"))
 	}
 
-	for _, der := range certs {
-		if _, err := x509.ParseCertificate(der); err != nil {
-			return c.fail(errors.New("invalid certificate reply"))
+	result := make([]*x509.Certificate, len(encoded))
+	for i, der := range encoded {
+		if err := c.ctx.Err(); err != nil {
+			return nil, err
 		}
+
+		cert, err := parse(der)
+		if err != nil {
+			if CheckCertificateDER(der) != nil {
+				return nil, c.fail(errors.New("invalid certificate reply"))
+			}
+
+			return nil, fmt.Errorf("%w: cannot decode certificate %d: %w", ErrInvalidInput, i+1, err)
+		}
+
+		result[i] = cert
 	}
 
-	return nil
+	return result, nil
+}
+
+func (c *Operation) certificates(encoded ...[]byte) ([]*x509.Certificate, error) {
+	return c.decodeCertificates(encoded, x509.ParseCertificate)
 }
 
 func validOCSPReply(data []byte, req ValidationRequest) bool {

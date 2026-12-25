@@ -48,7 +48,9 @@ func Open(ctx context.Context, options ...Option) (*Client, error) {
 }
 
 // Close releases the backend session. It may be called more than once. Close
-// waits for an in-flight operation to return before releasing the backend.
+// waits for the active backend call. WithCustomOCSP performs issuer lookup and
+// HTTP after releasing the backend. Those steps can outlive Close and remain
+// subject to the validation context.
 // Repeated calls return the saved result of closing.
 // Close returns nil for a nil client.
 func (c *Client) Close() error {
@@ -259,6 +261,20 @@ func openWithBackendFactory(ctx context.Context, options []Option, factory backe
 		return nil, err
 	}
 
+	// Reject malformed options before acquiring a native session. An isolated
+	// worker relies on every created native session reaching Init.
+	trust := make([]trustedCertificate, len(cfg.trusted))
+	for i, cert := range cfg.trusted {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		trust[i], err = trustedInput(cert, cfg.maxInputSize)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	session, err := factory(cfg)
 	if err != nil {
 		return nil, err
@@ -275,16 +291,27 @@ func openWithBackendFactory(ctx context.Context, options []Option, factory backe
 		}
 	}()
 
-	if err := setupOpenedClient(ctx, client, cfg); err != nil {
-		return nil, err
-	}
-
-	for _, cert := range cfg.trusted {
+	// Snapshot Java file inputs before launching the worker. Native paths
+	// remain paths, as required by the SDK when reloading a key store.
+	for i, input := range trust {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 
-		if err := client.LoadTrustedCertificate(ctx, cert); err != nil {
+		trust[i], err = session.PrepareTrust(ctx, input)
+		if err != nil {
+			return nil, session.NormalizeError(err)
+		}
+	}
+
+	if err := setupOpenedClient(ctx, client, cfg); err != nil {
+		return nil, err
+	}
+
+	for _, cert := range trust {
+		if err := withBackend(client, ctx, "LoadTrustedCertificate", func(ops backend) error {
+			return ops.LoadTrustedCertificate(ctx, cert)
+		}); err != nil {
 			return nil, err
 		}
 	}

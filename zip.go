@@ -29,7 +29,7 @@ type SignZIPRequest struct {
 	// an existing destination.
 	// The default native path has no atomic create-if-absent guarantee.
 	OutputPath string
-	// CertificateTimeCheck controls native certificate-time validation for the
+	// CertificateTimeCheck controls certificate-time validation for the
 	// ZIP signature.
 	CertificateTimeCheck CertificateTimeCheck
 }
@@ -144,7 +144,7 @@ func (c *Client) SignZIP(ctx context.Context, req SignZIPRequest) (*SignedZIP, e
 	})
 }
 
-// VerifyZIP verifies the ZIP container at req.Path and returns native
+// VerifyZIP verifies the ZIP container at req.Path and returns backend
 // diagnostics.
 func (c *Client) VerifyZIP(ctx context.Context, req VerifyZIPRequest) (*Verification, error) {
 	if ctx == nil {

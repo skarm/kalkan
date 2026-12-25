@@ -277,3 +277,17 @@ func TestEndpointPolicyOpenAndOCSPOverride(t *testing.T) {
 		t.Fatalf("rejected OCSP URL reached native: %q", responder)
 	}
 }
+
+func TestInvalidEndpointDoesNotExposeURL(t *testing.T) {
+	for _, raw := range []string{"http://user:password@example.invalid:bad/path?private=confidential", "http://user:password@example.invalid/%zz?private=confidential"} {
+		_, err := nativeOCSPEndpoint(raw, nil)
+		if !errors.Is(err, ErrInvalidInput) {
+			t.Fatal(err)
+		}
+		for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+			if strings.Contains(cause.Error(), "password") || strings.Contains(cause.Error(), "confidential") {
+				t.Fatal("endpoint leaked in error")
+			}
+		}
+	}
+}

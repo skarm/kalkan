@@ -66,10 +66,10 @@ type ValidateCertificateRequest struct {
 	CertificateTimeCheck CertificateTimeCheck
 }
 
-// CertificateValidation contains the native diagnostics and optional OCSP
+// CertificateValidation contains backend diagnostics and optional OCSP
 // response from a successful [Client.ValidateCertificate] call.
 type CertificateValidation struct {
-	// Info is KalkanCrypt's native validation information string.
+	// Info is KalkanCrypt's backend validation information string.
 	Info string
 	// OCSPResponse contains the raw OCSP response when ReturnOCSPResponse is true.
 	// WithCustomOCSP verifies this response in Go before it returns it.
@@ -84,13 +84,15 @@ type validationInput struct {
 	maxSize     int64
 	mode        CertificateValidationMode
 	source      string
+	policy      *EndpointPolicy
 	checkTime   time.Time
 	check       CertificateTimeCheck
 	returnOCSP  bool
 }
 
 // ValidateCertificate validates a certificate chain through KalkanCrypt.
-// OCSP uses the native implementation unless [WithCustomOCSP] is enabled.
+// Java uses its own OCSP implementation and rejects explicit OCSP check times.
+// The native backend uses SDK OCSP unless [WithCustomOCSP] is enabled.
 // WithCustomOCSP checks the supplied certificate's status in Go after native chain validation.
 // The Go check verifies signatures and limits HTTP requests through the
 // context and [WithOCSPTimeout].
@@ -141,8 +143,15 @@ func (c *Client) ValidateCertificate(ctx context.Context, req ValidateCertificat
 
 	return withBackendResult(c, ctx, "ValidateCertificate", func(session backend) (*CertificateValidation, error) {
 		return session.ValidateCertificate(ctx, validationInput{
-			certificate: cert, explicitDER: req.Certificate.encoding != EncodingRaw && req.Certificate.encoding != EncodingAuto, maxSize: c.configuredMaxInputSize(), mode: req.Mode, source: revocationSource,
-			checkTime: req.CheckTime, check: req.CertificateTimeCheck, returnOCSP: req.ReturnOCSPResponse,
+			certificate: cert,
+			explicitDER: req.Certificate.encoding != EncodingRaw && req.Certificate.encoding != EncodingAuto,
+			maxSize:     c.configuredMaxInputSize(),
+			mode:        req.Mode,
+			source:      revocationSource,
+			policy:      c.config.endpointPolicy,
+			checkTime:   req.CheckTime,
+			check:       req.CertificateTimeCheck,
+			returnOCSP:  req.ReturnOCSPResponse,
 		})
 	})
 }
@@ -155,12 +164,7 @@ func (c *Client) revocationSource(req ValidateCertificateRequest) (string, error
 		}
 
 		if req.Mode == CertificateValidationOCSP {
-			var policy *EndpointPolicy
-			if c != nil {
-				policy = c.config.endpointPolicy
-			}
-
-			return normalizeNativeHTTPURLWithPolicy("certificate revocation OCSP URL", path, endpointPurposeOCSP, policy)
+			return path, nil
 		}
 
 		return validateNativePathString("certificate revocation source", path)

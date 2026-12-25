@@ -2,10 +2,9 @@ package kalkan
 
 import (
 	"fmt"
-	"net/url"
-	"strconv"
 	"strings"
-	"unicode"
+
+	"github.com/skarm/kalkan/internal/httpinput"
 )
 
 func validateNativePathString(field, path string) (string, error) {
@@ -33,44 +32,9 @@ func normalizeNativeHTTPURL(field, value string) (string, error) {
 }
 
 func normalizeNativeHTTPURLWithPolicy(field, value string, purpose endpointPurpose, policy *EndpointPolicy) (string, error) {
-	trimmedURL := strings.TrimSpace(value)
-	if trimmedURL == "" {
-		return "", fmt.Errorf("%w: %s is empty", ErrInvalidInput, field)
-	}
-
-	if err := rejectEmbeddedNUL(field, trimmedURL); err != nil {
-		return "", err
-	}
-
-	if strings.ContainsFunc(trimmedURL, unicode.IsSpace) {
-		return "", fmt.Errorf("%w: %s contains whitespace", ErrInvalidInput, field)
-	}
-
-	parsedURL, err := url.Parse(trimmedURL)
+	trimmedURL, parsedURL, err := httpinput.Parse(field, value)
 	if err != nil {
-		return "", fmt.Errorf("%w: %s is invalid: %w", ErrInvalidInput, field, err)
-	}
-
-	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
-		return "", fmt.Errorf("%w: %s must use http or https", ErrInvalidInput, field)
-	}
-
-	if parsedURL.Hostname() == "" {
-		return "", fmt.Errorf("%w: %s host is empty", ErrInvalidInput, field)
-	}
-
-	if port := parsedURL.Port(); port != "" {
-		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-			return "", fmt.Errorf("%w: %s port must be in range 0..65535", ErrInvalidInput, field)
-		}
-	}
-
-	// url.Parse leaves RawQuery opaque. Validate RFC 3986 percent escapes
-	// without rewriting '+', delimiters, repeated fields or escape casing.
-	if strings.Contains(parsedURL.RawQuery, "%") {
-		if _, err := url.QueryUnescape(parsedURL.RawQuery); err != nil {
-			return "", fmt.Errorf("%w: %s query contains invalid percent-encoding", ErrInvalidInput, field)
-		}
+		return "", fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 
 	if policy != nil {
@@ -85,4 +49,8 @@ func normalizeNativeHTTPURLWithPolicy(field, value string, purpose endpointPurpo
 	}
 
 	return trimmedURL, nil
+}
+
+func nativeOCSPEndpoint(raw string, policy *EndpointPolicy) (string, error) {
+	return normalizeNativeHTTPURLWithPolicy("certificate revocation OCSP URL", raw, endpointPurposeOCSP, policy)
 }

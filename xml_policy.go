@@ -9,6 +9,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"golang.org/x/text/encoding/ianaindex"
+
 	"github.com/skarm/kalkan/internal/soap"
 )
 
@@ -17,7 +19,6 @@ const (
 	xmlnsSOAP12 = soap.EnvelopeNamespace12
 	xmlnsWSU    = soap.WSUNamespace
 	xmlnsDSig   = "http://www.w3.org/2000/09/xmldsig#"
-	xmlnsXML    = "http://www.w3.org/XML/1998/namespace"
 
 	xmlWhitespaceChars = " \t\r\n"
 
@@ -402,19 +403,48 @@ func validateSOAPState(state soapVerificationState, expectedID string, signed bo
 }
 
 func xmlDocumentRoot(document []byte) (xml.Name, error) {
+	// Decode only the root scan. The provider receives the original bytes,
+	// and a SOAP envelope must still pass the strict UTF-8 policy above.
 	decoder := xml.NewDecoder(bytes.NewReader(document))
-	// Treat declared ASCII-compatible encodings as byte-compatible during the
-	// ASCII root tag scan.
-	decoder.CharsetReader = func(_ string, input io.Reader) (io.Reader, error) {
-		return input, nil
-	}
 
-	start, _, err := scanXMLDocumentRoot(decoder, document)
-	if err != nil {
-		return xml.Name{}, err
-	}
+	var asciiOnly, declared bool
 
-	return start.Name, nil
+	decoder.CharsetReader = func(label string, input io.Reader) (io.Reader, error) {
+		if declared {
+			return nil, errors.New("multiple XML encoding declarations")
+		}
+
+		declared = true
+
+		if strings.EqualFold(label, "UTF8") {
+			return input, nil
+		}
+
+		enc, err := ianaindex.IANA.Encoding(label)
+		if err != nil || enc == nil {
+			// Providers also accept labels outside the IANA registry.
+			// Only inspect ASCII markup in that case, never the payload.
+			asciiOnly = true
+			return input, nil
+		}
+
+		return enc.NewDecoder().Reader(input), nil
+	}
+	// Offsets reported after transcoding are not offsets in document.
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return xml.Name{}, fmt.Errorf("%w: signed XML must be well-formed: %w", ErrInvalidInput, err)
+		}
+
+		if start, ok := token.(xml.StartElement); ok {
+			if asciiOnly && bytes.IndexFunc(document[:decoder.InputOffset()], func(r rune) bool { return r > 127 }) >= 0 {
+				return xml.Name{}, fmt.Errorf("%w: non-ASCII XML root requires a known encoding", ErrInvalidInput)
+			}
+
+			return start.Name, nil
+		}
+	}
 }
 
 func collectSOAPVerificationState(decoder *xml.Decoder, document []byte, root xml.StartElement, expectedID string) (soapVerificationState, error) {

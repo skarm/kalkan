@@ -17,7 +17,6 @@ import (
 	"testing"
 
 	"github.com/skarm/kalkan"
-	"github.com/skarm/kalkan/ckalkan"
 	"github.com/skarm/kalkan/internal/testfixture"
 )
 
@@ -180,8 +179,8 @@ func openFixtureClient(t *testing.T, assets fixtureAssets) *kalkan.Client {
 			Type: kalkan.CertificateIntermediate,
 		}),
 	)
-	if errors.Is(err, ckalkan.ErrUnavailable) {
-		t.Skip("native-backed root API tests require Linux with cgo enabled")
+	if errors.Is(err, kalkan.ErrUnavailable) {
+		t.Skip("native loader unavailable in this build")
 	}
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)

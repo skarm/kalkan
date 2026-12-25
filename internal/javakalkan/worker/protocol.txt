@@ -1,4 +1,4 @@
-version kalkan-java/7
+version kalkan-java/8
 enum TrustRole int Auto=0 Root=1 Intermediate=2 User=3
 enum RevocationMode text None=none OCSP=ocsp CRL=crl
 enum Canonicalization int Inclusive=0 InclusiveWithComments=1 Inclusive11=2 Inclusive11WithComments=3 Exclusive=4 ExclusiveWithComments=5
@@ -14,23 +14,24 @@ status InvalidArgument 1
 status Unsupported 2
 status CryptoError 3
 status OutputLimit 4
-callback Fetch 5 Method:text URL:text Body:bytes -> 100 Status:text Body:bytes
+enum FetchStatus text OK=ok Policy=policy InvalidURL=invalid-url Limit=limit HTTP=http Network=network Timeout=timeout Canceled=canceled
+callback Fetch 5 Method:text URL:text Body:bytes -> 100 Status:FetchStatus Body:bytes
 
 0 Init Limit:int -> Version:text
 1 Hash Algorithm:text Data:bytes -> Digest:bytes
 2 LoadKeyStore Path:text Password:secret Alias:text ->
-3 SignCMS Alias:text Data:bytes Detached:bool IncludeCertificate:bool SkipTime:bool Timestamp:bool Existing:bytes Implicit:bool -> Signature:bytes
-4 VerifyCMS Signature:bytes Content:bytes Detached:bool SignerID:int SkipTime:bool Alias:text IncludeContent:bool -> Data:bytes? SignerCert:bytes? Info:text
-5 SignHash Alias:text Digest:bytes IncludeCertificate:bool SkipTime:bool Timestamp:bool -> Signature:bytes
+3 SignCMS Alias:text Data:bytes Detached:bool IncludeCertificate:bool SkipTime:bool Timestamp:bool Existing:bytes Implicit:bool -> Signature:bytes | append timestamp
+4 VerifyCMS Signature:bytes Content:bytes Detached:bool SignerID:int SkipTime:bool Alias:text IncludeContent:bool -> Data:bytes? SignerCert:bytes? Info:text | session
+5 SignHash Alias:text Digest:bytes IncludeCertificate:bool SkipTime:bool Timestamp:bool -> Signature:bytes | timestamp
 6 GetCertFromCMS Signature:bytes SignerID:int -> Certificates:list
 7 LoadTrustedCertificate Certificate:bytes Role:TrustRole ->
 8 ExportCertificate Alias:text -> Certificate:bytes
 10 ConfigureRevocation Mode:RevocationMode Source:text LocalCRLs:bytes ->
-11 ValidateCertificate Certificate:bytes Mode:RevocationMode Source:text LocalCRLs:bytes SkipTime:bool CheckTime:instant ReturnOCSP:bool -> Info:text OCSPResponse:bytes?
+11 ValidateCertificate Certificate:bytes Mode:RevocationMode Source:text LocalCRLs:bytes SkipTime:bool CheckTime:instant ReturnOCSP:bool -> Info:text OCSPResponse:bytes? | validation
 12 SetTSAURL URL:text ->
-13 GetTimeFromSig Signature:bytes SignerID:int -> Millis:text
+13 GetTimeFromSig Signature:bytes SignerID:int -> Millis:text | session
 30 SignXML Alias:text XML:bytes NodeID:text Parent:text Namespace:text Canonicalization:Canonicalization SkipTime:bool -> XML:bytes Previous:text Inserted:text
-31 VerifyXML Alias:text XML:bytes Canonicalization:Canonicalization SkipTime:bool -> Info:text
+31 VerifyXML Alias:text XML:bytes Canonicalization:Canonicalization SkipTime:bool -> Info:text | session
 32 SignWSSE Alias:text XML:bytes NodeID:text Canonicalization:Canonicalization SkipTime:bool -> XML:bytes
 33 GetCertFromXML XML:bytes -> Certificates:list
 34 GetSigAlgFromXML XML:bytes -> Algorithm:text

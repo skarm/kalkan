@@ -60,7 +60,7 @@ type SignHashRequest struct {
 	// OutputFormat selects the CMS output representation. The zero value
 	// returns raw DER CMS bytes.
 	OutputFormat CMSOutputFormat
-	// CertificateTimeCheck controls native certificate-time validation for the
+	// CertificateTimeCheck controls certificate-time validation for the
 	// digest signature.
 	CertificateTimeCheck CertificateTimeCheck
 }

@@ -20,7 +20,7 @@
 // mutex waits, or active SDK calls. Hard deadlines require process isolation.
 // [WithCustomOCSP] optionally runs OCSP HTTP requests and response verification
 // in Go after native chain validation. Its HTTP exchange honors cancellation
-// and [WithOCSPTimeout]. By default, OCSP uses the native implementation.
+// and [WithOCSPTimeout]. By default each backend handles its own OCSP requests.
 // Java clients own independent worker processes; canceling an active worker
 // request terminates its session. Cleanup waits without a context.
 // Passwords passed as Go strings cannot be zeroized by this package.

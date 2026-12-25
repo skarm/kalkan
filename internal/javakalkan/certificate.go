@@ -2,59 +2,46 @@ package javakalkan
 
 import (
 	"bytes"
+	"crypto/x509"
 	"encoding/asn1"
 	"errors"
 	"fmt"
 	"time"
 )
 
-func (c *Operation) X509LoadCertificateFromFile(path string, role TrustRole) error {
+func (c *Operation) ReadTrustFile(path string) ([]byte, error) {
 	data, err := c.readFile(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("-----BEGIN")) {
 		data, err = decodePEMBlock(data, "CERTIFICATE")
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	_, err = wireLoadTrustedCertificate{
-		Certificate: data,
-		Role:        role,
-	}.call(c)
+	return data, nil
+}
 
+func (c *Operation) LoadTrustedDER(der []byte, role TrustRole) error {
+	_, err := wireLoadTrustedCertificate{Certificate: der, Role: role}.call(c)
 	return err
 }
 
-func (c *Operation) LoadTrustedDER(der []byte) error {
-	if err := checkCertificateDER(der); err != nil {
-		return err
-	}
-
-	_, err := wireLoadTrustedCertificate{
-		Certificate: der,
-		Role:        TrustRoleAuto,
-	}.call(c)
-
-	return err
-}
-
-func (c *Operation) ExportCertificate() ([]byte, error) {
-	fields, err := wireExportCertificate{
-		Alias: "",
-	}.call(c)
+func (c *Operation) ExportCertificate() (*x509.Certificate, error) {
+	fields, err := (wireExportCertificate{}).call(c)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := c.checkCertificates(fields.Certificate); err != nil {
+	certs, err := c.certificates(fields.Certificate)
+	if err != nil {
 		return nil, err
 	}
 
-	return fields.Certificate, nil
+	return certs[0], nil
 }
 
 type ValidationResult struct {
@@ -66,7 +53,7 @@ type ValidationRequest struct {
 	Certificate []byte
 	ExplicitDER bool
 	Mode        RevocationMode
-	Source      string
+	Source      RevocationSource
 	CheckTime   time.Time
 	SkipTime    bool
 	ReturnOCSP  bool
@@ -79,14 +66,14 @@ func (c *Operation) ValidateCertificate(req ValidationRequest) (ValidationResult
 	}
 
 	if req.ExplicitDER {
-		if err := checkCertificateDER(req.Certificate); err != nil {
+		if err := CheckCertificateDER(req.Certificate); err != nil {
 			return result, err
 		}
 	}
 
 	mode := req.Mode
 
-	source, local, err := c.revocationSource(mode, req.Source)
+	local, err := c.localCRLs(req.Source.Path)
 	if err != nil {
 		return result, err
 	}
@@ -114,7 +101,7 @@ func (c *Operation) ValidateCertificate(req ValidationRequest) (ValidationResult
 	fields, err := wireValidateCertificate{
 		Certificate: cert,
 		Mode:        mode,
-		Source:      source,
+		Source:      req.Source.Endpoint,
 		LocalCRLs:   local,
 		SkipTime:    req.SkipTime,
 		CheckTime:   checkTime,
@@ -133,14 +120,30 @@ func (c *Operation) ValidateCertificate(req ValidationRequest) (ValidationResult
 	return result, nil
 }
 
-// CertificateFactory accepts PEM as well. Explicit encodings must decode
-// to one DER sequence before the provider parses the certificate itself.
-func checkCertificateDER(data []byte) error {
+// CheckCertificateDER checks only the envelope. Interpretation of names,
+// extensions and algorithms belongs to the certificate decoder.
+func CheckCertificateDER(data []byte) error {
 	var value asn1.RawValue
 
 	rest, err := asn1.Unmarshal(data, &value)
 	if err != nil || len(rest) != 0 || value.Class != asn1.ClassUniversal || value.Tag != asn1.TagSequence || !value.IsCompound {
 		return fmt.Errorf("%w: expected one DER certificate", ErrInvalidInput)
+	}
+
+	body := value.Bytes
+	for _, tag := range []byte{0x30, 0x30, 0x03} {
+		if len(body) == 0 || body[0] != tag {
+			return fmt.Errorf("%w: invalid certificate envelope", ErrInvalidInput)
+		}
+
+		body, err = asn1.Unmarshal(body, &value)
+		if err != nil || len(value.Bytes) == 0 {
+			return fmt.Errorf("%w: incomplete certificate field", ErrInvalidInput)
+		}
+	}
+
+	if len(body) != 0 {
+		return fmt.Errorf("%w: trailing certificate field", ErrInvalidInput)
 	}
 
 	return nil

@@ -44,8 +44,8 @@ func openFixtureClient(t *testing.T, assets fixtureAssets, options ...Option) *C
 		}),
 	}, options...)
 	client, err := Open(context.Background(), options...)
-	if errors.Is(err, ckalkan.ErrUnavailable) {
-		t.Skip("native-backed root API tests require Linux with cgo enabled")
+	if errors.Is(err, ErrUnavailable) {
+		t.Skip("native loader unavailable in this build")
 	}
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)

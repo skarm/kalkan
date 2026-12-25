@@ -157,8 +157,9 @@ CRLs, CMS and OCSP/TSA responses. Local HTTP responders test timestamp issuance,
 verification and revocation without depending on live PKI services. XML tests
 cover canonicalization, selected nodes, signed SOAP bodies, certificate metadata,
 trust, revocation and rejection of altered or unsafe documents.
-Live native/Java interoperability tests additionally require
-`KALKANCRYPT_LIBRARY` and are not part of the Java-only matrix.
+The Linux/JDK 17 job also sets `KALKANCRYPT_LIBRARY` for `TestJavaNativeInterop`.
+It compares all four digests and verifies ZIP archives and attached and detached CMS in both
+directions with the two SDKs loaded in the same test process.
 
 Both native and Java SDK jobs require the `KCSDK_TOKEN` repository secret with
 read access to the private `skarm/kcsdk` repository. SDK checkout credentials are

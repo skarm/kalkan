@@ -176,13 +176,13 @@ final class TimestampOperations {
     private Date validateTimestamp(
             TimeStampToken token, byte[] signature, List<X509Certificate> available)
             throws Exception {
-        CMSSignedData cms = token.toCMSSignedData();
-        SignerInformation signer = validateTokenStructure(token, cms);
+        var parsed = CmsSupport.metadata(token.getEncoded());
+        SignerInformation signer = validateTokenStructure(parsed);
         TimeStampTokenInfo info = token.getTimeStampInfo();
         validateTokenInfo(info, signature);
 
         List<X509Certificate> certificates = new ArrayList<>(available);
-        certificates.addAll(CmsSupport.availableCertificates(validation, cms));
+        certificates.addAll(CmsSupport.availableCertificates(validation, parsed));
         X509Certificate certificate = CmsSupport.signerCertificate(signer, certificates);
         validateTsaCertificate(certificate, info);
 
@@ -196,14 +196,15 @@ final class TimestampOperations {
         return info.getGenTime();
     }
 
-    private static SignerInformation validateTokenStructure(TimeStampToken token, CMSSignedData cms)
+    private static SignerInformation validateTokenStructure(CmsSupport.ParsedCMS parsed)
             throws Exception {
+        CMSSignedData cms = parsed.cms();
         ASN1Sequence info = ASN1Sequence.getInstance(singleASN1(CmsSupport.attachedContent(cms)));
         if (!DERInteger.getInstance(info.getObjectAt(0)).getValue().equals(BigInteger.ONE)) {
             throw new Failure(CRYPTO_ERROR, "Unsupported timestamp token version");
         }
 
-        List<SignerInformation> signers = CmsSupport.orderedSigners(cms, CmsSupport.parseSignedData(token.getEncoded()));
+        List<SignerInformation> signers = parsed.signers();
         if (signers.size() != 1) {
             throw new Failure(CRYPTO_ERROR, "Timestamp token must have exactly one signer");
         }

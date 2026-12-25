@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -539,6 +540,15 @@ func TestSetProxyRejectsInvalidProxyBeforeNativeCall(t *testing.T) {
 	}
 	client := &Client{session: newNativeBackend(native)}
 
+	previous := Proxy{Enabled: true, Address: "proxy.example", Port: "3128"}
+	client.config.proxy = previous
+	for _, host := range []string{"localhost:8080", "[::1", "[[localhost]]", "[127.0.0.1]", "::1]", "[::1]:8080"} {
+		err := client.SetProxy(t.Context(), Proxy{Enabled: true, Address: host, Port: "8080"})
+		if !errors.Is(err, ErrInvalidInput) || client.config.proxy != previous {
+			t.Fatalf("invalid update %q: %v", host, err)
+		}
+	}
+
 	err := client.SetProxy(context.Background(), Proxy{Enabled: true, Port: "3128"})
 	if err == nil || !strings.Contains(err.Error(), "proxy address is empty") {
 		t.Fatalf("SetProxy error = %v, want proxy address validation", err)
@@ -764,4 +774,16 @@ func encodeTestXMLUTF16(document []byte, order binary.ByteOrder, bom bool) []byt
 		output = append(output, encoded[:]...)
 	}
 	return output
+}
+
+func TestProxyCanonicalHTTPAddress(t *testing.T) {
+	for _, host := range []string{"::1", "[::1]", " [::1] "} {
+		for _, port := range []string{"80", "+80", "00080", " +00080 "} {
+			p := Proxy{Enabled: true, Address: host, Port: port}
+			endpoint, err := p.httpURL()
+			if err != nil || endpoint.Host != "[::1]:80" {
+				t.Fatalf("host %q port %q: %v %v", host, port, endpoint, err)
+			}
+		}
+	}
 }

@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/skarm/kalkan/internal/javakalkan"
@@ -22,14 +22,6 @@ func newJavaBackend(cfg config) *javaBackend {
 		limit = DefaultMaxOutputBufferSize
 	}
 
-	mode, source := CertificateValidationOCSP, cfg.ocspURL
-	if revocation := cfg.java.revocation; revocation != nil {
-		mode = revocation.mode
-		if mode != CertificateValidationOCSP || revocation.source != "" {
-			source = revocation.source
-		}
-	}
-
 	policy := cloneEndpointPolicy(cfg.endpointPolicy)
 	client := javakalkan.New(javakalkan.Config{
 		ProviderPath:     cfg.java.providerPath,
@@ -37,10 +29,14 @@ func newJavaBackend(cfg config) *javaBackend {
 		XMLLibraries:     slices.Clone(cfg.java.xmlLibraries),
 		MaxInputSize:     cfg.maxInputSize,
 		MaxOutputSize:    limit,
-		RevocationMode:   javaRevocationMode(mode),
-		RevocationSource: source,
-		ValidateURL: func(raw string) (string, error) {
-			return normalizeNativeHTTPURLWithPolicy("Java validation URL", raw, "revocation", policy)
+		RevocationMode:   javaRevocationMode(cfg.java.revocation.mode),
+		RevocationSource: cfg.java.source,
+		ValidateURL: func(u *url.URL) error {
+			if policy == nil {
+				return nil
+			}
+
+			return policy.validateEndpoint("Java validation URL", "revocation", u)
 		},
 	})
 
@@ -108,11 +104,16 @@ func javaRevocationMode(mode CertificateValidationMode) javakalkan.RevocationMod
 }
 
 func (b *javaBackend) ValidateCertificate(ctx context.Context, input validationInput) (*CertificateValidation, error) {
+	source, err := javaSource(input.mode, input.source)
+	if err != nil {
+		return nil, err
+	}
+
 	result, err := b.client.WithContext(ctx).ValidateCertificate(javakalkan.ValidationRequest{
 		Certificate: input.certificate,
 		ExplicitDER: input.explicitDER,
 		Mode:        javaRevocationMode(input.mode),
-		Source:      input.source,
+		Source:      source,
 		CheckTime:   input.checkTime,
 		SkipTime:    input.check == SkipCertificateTimeCheck,
 		ReturnOCSP:  input.returnOCSP,
@@ -128,20 +129,31 @@ func (b *javaBackend) LoadKeyStore(ctx context.Context, store KeyStore) error {
 	return b.client.WithContext(ctx).LoadKeyStore(store.Password, store.Path, store.Alias)
 }
 
-func (b *javaBackend) LoadTrustedCertificate(ctx context.Context, cert trustedCertificate) error {
-	operation := b.client.WithContext(ctx)
+func (b *javaBackend) PrepareTrust(ctx context.Context, cert trustedCertificate) (trustedCertificate, error) {
+	var err error
 	if cert.path != "" {
-		return operation.X509LoadCertificateFromFile(cert.path, javaTrustRole(cert.certType))
+		cert.data, err = b.client.WithContext(ctx).ReadTrustFile(cert.path)
+	} else {
+		encoding := [...]Encoding{CertificateDER: EncodingDER, CertificatePEM: EncodingPEM, CertificateBase64: EncodingBase64}[cert.format]
+		cert.data, err = decodeCertificate(cert.data, encoding)
 	}
 
-	encoding := [...]Encoding{CertificateDER: EncodingDER, CertificatePEM: EncodingPEM, CertificateBase64: EncodingBase64}[cert.format]
-
-	der, err := decodeCertificate(cert.data, encoding)
 	if err != nil {
-		return err
+		return trustedCertificate{}, err
 	}
 
-	return operation.LoadTrustedDER(der)
+	cert.format = CertificateDER
+
+	return cert, javakalkan.CheckCertificateDER(cert.data)
+}
+
+func (b *javaBackend) LoadTrustedCertificate(ctx context.Context, cert trustedCertificate) error {
+	role := javakalkan.TrustRoleAuto
+	if cert.path != "" {
+		role = javaTrustRole(cert.certType)
+	}
+
+	return b.client.WithContext(ctx).LoadTrustedDER(cert.data, role)
 }
 
 func (b *javaBackend) Init(ctx context.Context) error { return b.client.WithContext(ctx).Init() }
@@ -150,17 +162,12 @@ func (b *javaBackend) SetTSAURL(ctx context.Context, url string) error {
 }
 
 func (b *javaBackend) SetProxy(ctx context.Context, p Proxy) error {
-	return b.client.WithContext(ctx).SetProxy(javakalkan.Proxy{
-		Enabled:  p.Enabled,
-		Address:  strings.TrimSpace(p.Address),
-		Port:     strings.TrimSpace(p.Port),
-		User:     p.User,
-		Password: p.Password,
-	})
-}
+	endpoint, err := p.httpURL()
+	if err != nil {
+		return err
+	}
 
-func (b *javaBackend) ExportCertificate(ctx context.Context) ([]byte, error) {
-	return b.client.WithContext(ctx).ExportCertificate()
+	return b.client.WithContext(ctx).SetProxy(endpoint)
 }
 
 func javaEncoding(encoding Encoding) javakalkan.Encoding {

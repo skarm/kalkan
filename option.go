@@ -40,6 +40,7 @@ type config struct {
 	endpointPolicy      *EndpointPolicy
 	observer            Observer
 	libraryPath         string
+	librarySet          bool
 	java                javaConfig
 	tsaURL              string
 	ocspURL             string
@@ -58,6 +59,7 @@ type Option func(*config)
 func WithLibraryPath(path string) Option {
 	return func(c *config) {
 		c.libraryPath = path
+		c.librarySet = true
 	}
 }
 
@@ -131,6 +133,12 @@ func WithTrustedCertificate(cert TrustedCertificate) Option {
 // It does not limit files read directly by the native SDK or PKCS12 containers
 // loaded by the Java provider. Values less than or equal to zero disable this
 // limit; backend-specific protocol and archive limits still apply.
+//
+// Java SignZIP uses a 64 MiB cap, reduced by a smaller positive input limit.
+// Excess input data returns [ErrInvalidInput]. Once the inputs fit, the same
+// cap applies separately to the total uncompressed size of the signed entries
+// (including manifest and signature) and to the final ZIP file. Exceeding
+// either output limit returns a *ckalkan.OutputBufferLimitError.
 func WithMaxInputSize(size int64) Option {
 	return func(c *config) {
 		c.maxInputSize = max(size, 0)
@@ -138,8 +146,9 @@ func WithMaxInputSize(size int64) Option {
 }
 
 // WithMaxOutputBufferSize limits each native output buffer or Java result field.
-// Zero selects DefaultMaxOutputBufferSize. Positive values must fit in a signed
-// 32-bit integer. A negative value makes Open return ErrInvalidInput.
+// Zero selects DefaultMaxOutputBufferSize. Native limits are capped at 2^31-1
+// bytes. Java rejects larger values. Negative values always make Open return
+// ErrInvalidInput.
 func WithMaxOutputBufferSize(size int) Option {
 	return func(c *config) {
 		c.maxOutputBufferSize = size
@@ -213,21 +222,25 @@ func (c *config) validate() error {
 		return err
 	}
 
-	endpointPolicy := c.startupEndpointPolicy()
+	if c.java.providerSet {
+		if err := c.prepareJavaEndpoints(); err != nil {
+			return err
+		}
+	} else {
+		tsaURL, err := normalizeNativeHTTPURLWithPolicy("TSA URL", c.tsaURL, endpointPurposeTSA, c.endpointPolicy)
+		if err != nil {
+			return err
+		}
 
-	tsaURL, err := normalizeNativeHTTPURLWithPolicy("TSA URL", c.tsaURL, endpointPurposeTSA, endpointPolicy)
-	if err != nil {
-		return err
+		c.tsaURL = tsaURL
+
+		ocspURL, err := normalizeNativeHTTPURLWithPolicy("OCSP URL", c.ocspURL, endpointPurposeOCSP, c.endpointPolicy)
+		if err != nil {
+			return err
+		}
+
+		c.ocspURL = ocspURL
 	}
-
-	c.tsaURL = tsaURL
-
-	ocspURL, err := normalizeNativeHTTPURLWithPolicy("OCSP URL", c.ocspURL, endpointPurposeOCSP, endpointPolicy)
-	if err != nil {
-		return err
-	}
-
-	c.ocspURL = ocspURL
 
 	if c.proxy != nil {
 		if err := c.proxy.validate(); err != nil {

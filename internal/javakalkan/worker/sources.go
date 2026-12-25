@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"fmt"
 	"os"
-	"path/filepath"
 )
 
 //go:generate python3 build.py
@@ -15,7 +14,9 @@ var archive []byte
 
 // Prepare materializes only the compiled worker in a private session directory.
 func Prepare(directory string) (string, error) {
-	path := filepath.Join(directory, "worker.jar")
+	// Preserve MkdirTemp's path. Cleaning a symlink followed by ".." can
+	// redirect the write outside the directory just created.
+	path := directory + string(os.PathSeparator) + "worker.jar"
 	if err := os.WriteFile(path, archive, 0o600); err != nil {
 		return "", fmt.Errorf("prepare Java worker: %w", err)
 	}

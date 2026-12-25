@@ -77,7 +77,16 @@ def text_mask(args):
     return mask(args, lambda kind: JAVA_TYPES.get(kind) == "String" or kind == "secret")
 
 
-def operation(go, java, code, name, inputs, outputs):
+def operation(go, java, code, name, inputs, outputs, rules):
+    permissions = {
+        "session": "sessionRevocation:true,",
+        "append": "sessionRevocation:len(v.Existing)!=0,",
+        "timestamp": "timestamp:v.Timestamp,",
+        "validation": "mode:v.Mode, local:len(v.LocalCRLs)!=0,",
+    }
+    access = "".join(permissions[rule] for rule in rules)
+    if access:
+        access = "network:callbackPolicy{" + access + "},"
     count = -1 if outputs and outputs[0][1] == "list" else len(outputs)
     secret = mask(inputs, lambda kind: kind == "secret")
     required = mask(outputs, lambda kind: not kind.endswith("?"))
@@ -85,7 +94,7 @@ def operation(go, java, code, name, inputs, outputs):
     go.append(f"const wire{name}Code = {code}")
     go.extend([f"type wire{name} struct {{", go_fields(inputs), "}",
                f"func (v wire{name}) request() request {{",
-               f'return request{{name:"{name}", opcode:wire{name}Code, outputs:{count}, textMask:{text_mask(inputs)}, secretMask:{secret}, replyTextMask:{text_mask(outputs)}, requiredMask:{required},',
+               f'return request{{name:"{name}", opcode:wire{name}Code, outputs:{count}, textMask:{text_mask(inputs)}, secretMask:{secret}, replyTextMask:{text_mask(outputs)}, requiredMask:{required},{access}',
                "fields: [][]byte{" + go_values(inputs) + "}}", "}",
                f"type wire{name}Reply struct {{", go_fields(outputs), "}",
                f"func (v wire{name}) call(c *Operation) (wire{name}Reply, error) {{",
@@ -124,7 +133,7 @@ def callback(go, java, name, code, inputs, response, outputs):
                  "        byte[][] encode() {",
                  "            return new byte[][] {" + java_values(inputs) + "};",
                  "        }", "    }"])
-    values = ", ".join(f"Arguments.string(args[{i}])" if kind == "text" else f"args[{i}]"
+    values = ", ".join(f"Arguments.string(args[{i}])" if JAVA_TYPES[kind] == "String" else f"args[{i}]"
                        for i, (_, kind) in enumerate(outputs))
     java.extend([f"    record {name}Reply({java_fields(outputs)}) {{",
                  f"        static {name}Reply decode(byte[][] args) throws Failure {{",
@@ -154,7 +163,9 @@ def bindings():
                 callback(go, java, args[0], args[1], fields(args[2:split]),
                          args[split+1], fields(args[split+2:]))
             else:
-                operation(go, java, tag, args[0], fields(args[1:split]), fields(args[split+1:]))
+                end = args.index("|") if "|" in args else len(args)
+                operation(go, java, tag, args[0], fields(args[1:split]),
+                          fields(args[split+1:end]), args[end+1:])
     java.append("}")
     formatted = subprocess.run(["gofmt"], input="\n".join(go), text=True,
                                stdout=subprocess.PIPE, check=True)

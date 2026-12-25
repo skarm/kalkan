@@ -2,6 +2,7 @@ package javakalkan
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,12 +22,14 @@ func (c *Operation) SetTSAURL(endpoint string) error {
 	return err
 }
 
-func (c *Operation) SetProxy(req Proxy) error {
+func (c *Operation) SetProxy(endpoint *url.URL) error {
 	if err := c.Err(); err != nil {
 		return err
 	}
 
-	return c.configureProxy(req)
+	c.proxyURL = endpoint
+
+	return nil
 }
 
 // Resolve paths shared with the persistent JVM at call time. Cleaning

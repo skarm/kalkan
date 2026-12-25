@@ -3,6 +3,9 @@ package kalkan
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"unicode"
@@ -89,50 +92,78 @@ type Proxy struct {
 }
 
 func (p Proxy) validate() error {
+	_, err := p.httpURL()
+	return err
+}
+
+// Both HTTP transports use the same validated endpoint. Keep the original
+// spelling in Proxy for the native SDK and the client configuration.
+func (p Proxy) httpURL() (*url.URL, error) {
 	if !p.Enabled {
-		return nil
+		return nil, nil
 	}
 
 	address := strings.TrimSpace(p.Address)
 	if address == "" {
-		return fmt.Errorf("%w: proxy address is empty", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: proxy address is empty", ErrInvalidInput)
 	}
 
 	if err := rejectEmbeddedNUL("proxy address", address); err != nil {
-		return err
+		return nil, err
+	}
+
+	if strings.ContainsAny(address, "[]:") {
+		host := address
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = host[1 : len(host)-1]
+		}
+
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() || ip.Zone() != "" {
+			return nil, fmt.Errorf("%w: proxy address must be a host without a port", ErrInvalidInput)
+		}
+
+		address = host
+	} else if strings.ContainsAny(address, "/@?#%\\") {
+		return nil, fmt.Errorf("%w: proxy address", ErrInvalidInput)
 	}
 
 	if strings.ContainsFunc(address, unicode.IsSpace) {
-		return fmt.Errorf("%w: proxy address contains whitespace", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: proxy address contains whitespace", ErrInvalidInput)
 	}
 
 	port := strings.TrimSpace(p.Port)
 	if port == "" {
-		return fmt.Errorf("%w: proxy port is empty", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: proxy port is empty", ErrInvalidInput)
 	}
 
 	if err := rejectEmbeddedNUL("proxy port", port); err != nil {
-		return err
+		return nil, err
 	}
 
 	number, err := strconv.Atoi(port)
 	if err != nil {
-		return fmt.Errorf("%w: proxy port must be a number: %w", ErrInvalidInput, err)
+		return nil, fmt.Errorf("%w: proxy port must be a number: %w", ErrInvalidInput, err)
 	}
 
 	if number < 1 || number > 65535 {
-		return fmt.Errorf("%w: proxy port must be in range 1..65535", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: proxy port must be in range 1..65535", ErrInvalidInput)
 	}
 
 	if err := rejectEmbeddedNUL("proxy user", p.User); err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := rejectEmbeddedNUL("proxy password", p.Password); err != nil {
-		return err
+		return nil, err
 	}
 
-	return nil
+	endpoint := &url.URL{Scheme: "http", Host: net.JoinHostPort(address, strconv.Itoa(number))}
+	if p.User != "" || p.Password != "" {
+		endpoint.User = url.UserPassword(p.User, p.Password)
+	}
+
+	return endpoint, nil
 }
 
 // LoadKeyStore loads a key container into the client session.
@@ -186,42 +217,54 @@ func (c *Client) LoadTrustedCertificate(ctx context.Context, cert TrustedCertifi
 		return err
 	}
 
+	input, err := trustedInput(cert, c.configuredMaxInputSize())
+	if err != nil {
+		return err
+	}
+
+	return withBackend(c, ctx, "LoadTrustedCertificate", func(session backend) error {
+		prepared, err := session.PrepareTrust(ctx, input)
+		if err != nil {
+			return err
+		}
+
+		return session.LoadTrustedCertificate(ctx, prepared)
+	})
+}
+
+func trustedInput(cert TrustedCertificate, limit int64) (trustedCertificate, error) {
 	if cert.Type < CertificateCA || cert.Type > CertificateUser {
-		return fmt.Errorf("%w: unknown certificate type %d", ErrInvalidInput, cert.Type)
+		return trustedCertificate{}, fmt.Errorf("%w: unknown certificate type %d", ErrInvalidInput, cert.Type)
 	}
 
 	path := cert.Path
 	if path != "" && len(cert.Data) != 0 {
-		return fmt.Errorf("%w: trusted certificate must set either Path or Data, not both", ErrInvalidInput)
+		return trustedCertificate{}, fmt.Errorf("%w: trusted certificate must set either Path or Data, not both", ErrInvalidInput)
 	}
 
 	if path != "" {
 		validatedPath, err := validateNativePathString("trusted certificate path", path)
 		if err != nil {
-			return err
+			return trustedCertificate{}, err
 		}
 
-		return withBackend(c, ctx, "LoadTrustedCertificate", func(session backend) error {
-			return session.LoadTrustedCertificate(ctx, trustedCertificate{path: validatedPath, certType: cert.Type})
-		})
+		return trustedCertificate{path: validatedPath, certType: cert.Type}, nil
 	}
 
 	if len(cert.Data) == 0 {
-		return fmt.Errorf("%w: trusted certificate data is empty", ErrInvalidInput)
+		return trustedCertificate{}, fmt.Errorf("%w: trusted certificate data is empty", ErrInvalidInput)
 	}
 
 	if cert.Format < CertificateDER || cert.Format > CertificateBase64 {
-		return fmt.Errorf("%w: unknown certificate format %d", ErrInvalidInput, cert.Format)
+		return trustedCertificate{}, fmt.Errorf("%w: unknown certificate format %d", ErrInvalidInput, cert.Format)
 	}
 
-	if err := validateBytesSize(cert.Data, "trusted certificate data", c.configuredMaxInputSize()); err != nil {
-		return err
+	if err := validateBytesSize(cert.Data, "trusted certificate data", limit); err != nil {
+		return trustedCertificate{}, err
 	}
 
-	return withBackend(c, ctx, "LoadTrustedCertificate", func(session backend) error {
-		// The buffer API identifies certificates by bytes and format, without a role.
-		return session.LoadTrustedCertificate(ctx, trustedCertificate{data: cert.Data, format: cert.Format})
-	})
+	// Buffer inputs have no explicit role.
+	return trustedCertificate{data: cert.Data, format: cert.Format}, nil
 }
 
 // SetProxy configures the backend and optional Go OCSP HTTP proxy for the open session.

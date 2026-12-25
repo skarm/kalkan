@@ -30,8 +30,6 @@ import kz.gov.pki.kalkan.asn1.cms.SignerInfo;
 import kz.gov.pki.kalkan.asn1.x509.AlgorithmIdentifier;
 import kz.gov.pki.kalkan.asn1.x509.TBSCertificateStructure;
 import kz.gov.pki.kalkan.asn1.x509.Time;
-import kz.gov.pki.kalkan.jce.provider.cms.CMSProcessableByteArray;
-import kz.gov.pki.kalkan.jce.provider.cms.CMSSignedData;
 import kz.gov.pki.kalkan.jce.provider.cms.SignerInformation;
 
 import java.security.MessageDigest;
@@ -70,21 +68,20 @@ final class CmsOperations {
             throws Exception {
         SignedData previous = null;
         if (existingCMS.length != 0) {
-            ContentInfo container = CmsSupport.parseSignedData(existingCMS);
-            if (SignedData.getInstance(container.getContent()).getSignerInfos().size()
+            var parsed = CmsSupport.parseSignedData(existingCMS, data, options.detached());
+            if (parsed.signers().size()
                     >= Wire.MAX_CERTIFICATES) {
                 throw new Failure(INVALID_ARGUMENT, "Too many CMS signers to append a signature");
             }
-            CMSSignedData existing = bindContent(container, data, options.detached());
             if (!options.detached()) {
-                byte[] payload = CmsSupport.attachedContent(existing);
+                byte[] payload = CmsSupport.attachedContent(parsed.cms());
                 if (!implicitCMS && !Arrays.equals(data, payload)) {
                     throw new Failure(
                             INVALID_ARGUMENT, "Data does not match the existing attached CMS content");
                 }
                 data = payload;
             }
-            previous = validatePreviousCMS(container, existing, options);
+            previous = validatePreviousCMS(parsed, options);
         }
         KeyStoreState.KeyEntry entry = signingKey(alias, options.skipCertificateTime());
         Algorithm algorithm = algorithm(entry.certificate);
@@ -103,7 +100,7 @@ final class CmsOperations {
     }
 
     byte[][] verify(
-            ContentInfo container,
+            byte[] encoded,
             byte[] data,
             boolean detached,
             int signerID,
@@ -111,32 +108,19 @@ final class CmsOperations {
             String alias,
             boolean includeContent)
             throws Exception {
-        return verifySigners(container, bindContent(container, data, detached), signerID,
+        return verifySigners(CmsSupport.parseSignedData(encoded, data, detached), signerID,
                 skipTime, alias, includeContent && !detached);
     }
 
-    private static CMSSignedData bindContent(ContentInfo container, byte[] data, boolean detached)
-            throws Failure {
-        SignedData signed = SignedData.getInstance(container.getContent());
-        boolean hasContent = signed.getEncapContentInfo().getContent() != null;
-        if (detached == hasContent) {
-            throw new Failure(INVALID_ARGUMENT, "Detached flag does not match the CMS container");
-        }
-        return detached
-                ? new CMSSignedData(new CMSProcessableByteArray(data), container)
-                : new CMSSignedData(container);
-    }
-
     private byte[][] verifySigners(
-            ContentInfo container,
-            CMSSignedData cms,
+            CmsSupport.ParsedCMS parsed,
             int signerID,
             boolean skipTime,
             String alias,
             boolean includeContent)
             throws Exception {
-        List<X509Certificate> available = CmsSupport.availableCertificates(validation, cms);
-        List<SignerInformation> signers = CmsSupport.orderedSigners(cms, container);
+        List<X509Certificate> available = CmsSupport.availableCertificates(validation, parsed);
+        List<SignerInformation> signers = parsed.signers();
         if (signers.isEmpty()) {
             throw new Failure(CRYPTO_ERROR, "CMS contains no signers");
         }
@@ -153,23 +137,22 @@ final class CmsOperations {
         for (int index = 0; index < signers.size(); index++) {
             SignerInformation signer = signers.get(index);
             X509Certificate certificate =
-                    verifySigner(signer, cms.getSignedContentTypeOID(), available, skipTime);
+                    verifySigner(signer, parsed.cms().getSignedContentTypeOID(), available, skipTime);
             verifiedTimestamps += timestamps.validateTimestamps(signer, available);
             if (index + 1 == signerID) {
                 selected = certificate.getEncoded();
             }
         }
 
-        byte[] content = includeContent ? CmsSupport.attachedContent(cms) : EMPTY;
+        byte[] content = includeContent ? CmsSupport.attachedContent(parsed.cms()) : EMPTY;
         String report = verificationReport(signers.size(), skipTime, verifiedTimestamps);
         return new Wire.VerifyCMSReply(content, selected, report).encode();
     }
 
     // Zero selects the complete list. ZIP extraction requests one specific signer.
     byte[][] certificates(byte[] encoded, int oneBasedID) throws Exception {
-        ContentInfo container = CmsSupport.parseSignedData(encoded);
-        CMSSignedData cms = new CMSSignedData(container);
-        List<SignerInformation> signers = CmsSupport.orderedSigners(cms, container);
+        var parsed = CmsSupport.metadata(encoded);
+        List<SignerInformation> signers = parsed.signers();
         if (signers.isEmpty()) {
             throw new Failure(CRYPTO_ERROR, "CMS contains no signers");
         }
@@ -179,7 +162,7 @@ final class CmsOperations {
         if (oneBasedID == Wire.ALL_SIGNERS && signers.size() > Wire.MAX_CERTIFICATES) {
             throw new Failure(INVALID_ARGUMENT, "Too many CMS signers");
         }
-        List<X509Certificate> embedded = CmsSupport.embeddedCertificates(cms);
+        List<X509Certificate> embedded = parsed.embedded();
         byte[][] result = new byte[oneBasedID == Wire.ALL_SIGNERS ? signers.size() : 1][];
         for (int i = 0; i < result.length; i++) {
             SignerInformation signer = signers.get(oneBasedID == Wire.ALL_SIGNERS ? i : oneBasedID - 1);
@@ -189,22 +172,21 @@ final class CmsOperations {
     }
 
     Date getTimestamp(byte[] encoded, int zeroBasedID) throws Exception {
-        ContentInfo container = CmsSupport.parseSignedData(encoded);
-        CMSSignedData cms = new CMSSignedData(container);
-        List<SignerInformation> signers = CmsSupport.orderedSigners(cms, container);
+        var parsed = CmsSupport.metadata(encoded);
+        List<SignerInformation> signers = parsed.signers();
         if (zeroBasedID >= signers.size()) {
             throw new Failure(INVALID_ARGUMENT, "Signer index is outside the CMS signer list");
         }
         SignerInformation signer = signers.get(zeroBasedID);
-        List<X509Certificate> available = CmsSupport.availableCertificates(validation, cms);
+        List<X509Certificate> available = CmsSupport.availableCertificates(validation, parsed);
         return timestamps.earliestVerifiedTimestamp(signer, available);
     }
 
     private SignedData validatePreviousCMS(
-            ContentInfo content, CMSSignedData existing, SignOptions options)
+            CmsSupport.ParsedCMS parsed, SignOptions options)
             throws Exception {
-        verifySigners(content, existing, Wire.ALL_SIGNERS, options.skipCertificateTime(), "", false);
-        SignedData previous = SignedData.getInstance(content.getContent());
+        verifySigners(parsed, Wire.ALL_SIGNERS, options.skipCertificateTime(), "", false);
+        SignedData previous = parsed.signed();
         if (!CMSObjectIdentifiers.data.equals(previous.getEncapContentInfo().getContentType())) {
             throw new Failure(UNSUPPORTED, "Appending a signer requires CMS id-data content");
         }

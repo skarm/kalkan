@@ -64,11 +64,21 @@ func KeyUsages(cert *x509.Certificate) []string {
 	return usages
 }
 
+// Label returns the SDK representation of a populated certificate property.
+// Absent properties have no output, including no label.
+func Label(name, value string) string {
+	if value == "" {
+		return ""
+	}
+
+	return name + "=" + value
+}
+
 func DeltaCRL(cert *x509.Certificate) (string, error) {
 	for _, ext := range cert.Extensions {
 		if ext.Id.String() == "2.5.29.46" {
 			values, err := certificateURIs(ext.Value, 0)
-			return "freshestCRL=" + strings.Join(values, ", "), err
+			return Label("freshestCRL", strings.Join(values, ", ")), err
 		}
 	}
 

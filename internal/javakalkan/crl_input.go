@@ -13,21 +13,20 @@ import (
 	"github.com/skarm/kalkan/internal/peminput"
 )
 
-func (c *Operation) revocationSource(mode RevocationMode, source string) (string, []byte, error) {
-	if source == "" || mode == RevocationModeNone {
-		return source, nil, nil
-	}
+// The zero value leaves the endpoint unspecified. Only Path requires local I/O.
+type RevocationSource struct {
+	Endpoint string
+	Path     string
+}
 
-	if mode == RevocationModeOCSP || strings.Contains(source, "://") {
-		// Only syntax is checked when configuring the backend. The destination
-		// policy is enforced by fetch, when an operation actually uses the URL.
-		endpoint, err := parseHTTPURL(source)
-		return endpoint, nil, err
+func (c *Operation) localCRLs(source string) ([]byte, error) {
+	if source == "" {
+		return nil, nil
 	}
 
 	info, err := os.Stat(source)
 	if err != nil {
-		return "", nil, fmt.Errorf("CRL source: %w", err)
+		return nil, fmt.Errorf("CRL source: %w", err)
 	}
 
 	var root *os.Root
@@ -36,13 +35,13 @@ func (c *Operation) revocationSource(mode RevocationMode, source string) (string
 	if info.IsDir() {
 		root, err = os.OpenRoot(source)
 		if err != nil {
-			return "", nil, err
+			return nil, err
 		}
 		defer root.Close()
 
 		entries, err := fs.ReadDir(root.FS(), ".")
 		if err != nil {
-			return "", nil, err
+			return nil, err
 		}
 
 		paths = nil
@@ -58,7 +57,7 @@ func (c *Operation) revocationSource(mode RevocationMode, source string) (string
 	}
 
 	if len(paths) == 0 || len(paths) > 256 {
-		return "", nil, fmt.Errorf("%w: CRL source requires 1..256 CRL files", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: CRL source requires 1..256 CRL files", ErrInvalidInput)
 	}
 
 	limit := c.evidenceLimit()
@@ -68,16 +67,16 @@ func (c *Operation) revocationSource(mode RevocationMode, source string) (string
 	for _, path := range paths {
 		data, err := c.readRegularFile(root, path, limit)
 		if err != nil {
-			return "", nil, err
+			return nil, err
 		}
 
 		bundle, err = appendCRLFile(bundle, data, limit)
 		if err != nil {
-			return "", nil, err
+			return nil, err
 		}
 	}
 
-	return "", bundle, nil
+	return bundle, nil
 }
 
 // Each PEM block must describe exactly one CRL. A binary file may contain

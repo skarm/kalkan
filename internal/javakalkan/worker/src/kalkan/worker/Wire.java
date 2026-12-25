@@ -2,7 +2,7 @@
 package kalkan.worker;
 final class Wire {
     private Wire() {}
-    static final String VERSION = "kalkan-java/7";
+    static final String VERSION = "kalkan-java/8";
     static final int TRUST_ROLE_AUTO = 0;
     static final int TRUST_ROLE_ROOT = 1;
     static final int TRUST_ROLE_INTERMEDIATE = 2;
@@ -28,6 +28,14 @@ final class Wire {
     static final int UNSUPPORTED = 2;
     static final int CRYPTO_ERROR = 3;
     static final int OUTPUT_LIMIT = 4;
+    static final String FETCH_STATUS_OK = "ok";
+    static final String FETCH_STATUS_POLICY = "policy";
+    static final String FETCH_STATUS_INVALID_URL = "invalid-url";
+    static final String FETCH_STATUS_LIMIT = "limit";
+    static final String FETCH_STATUS_HTTP = "http";
+    static final String FETCH_STATUS_NETWORK = "network";
+    static final String FETCH_STATUS_TIMEOUT = "timeout";
+    static final String FETCH_STATUS_CANCELED = "canceled";
     static final int FETCH_REQUEST = 5;
     static final int FETCH_RESPONSE = 100;
     static final int FETCH_FIELDS = 3;

@@ -6,13 +6,12 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/skarm/kalkan/internal/cmsinput"
 	"github.com/skarm/kalkan/internal/fileinput"
 	"github.com/skarm/kalkan/internal/peminput"
 )
 
 // preparedCMS is the backend contract. For explicit appends both sources
-// contain the checked in-memory bytes, independent of the original encoding.
+// contain decoded bytes. Each backend checks the container before signing.
 type preparedCMS SignCMSRequest
 
 func prepareCMS(ctx context.Context, req SignCMSRequest, limit int64) (preparedCMS, error) {
@@ -54,10 +53,6 @@ func prepareCMS(ctx context.Context, req SignCMSRequest, limit int64) (preparedC
 	data, err := cmsAppendData(ctx, req.Data, limit)
 	if err != nil {
 		return preparedCMS{}, err
-	}
-
-	if err := cmsinput.Check(existing, data.data, req.Detached); err != nil {
-		return preparedCMS{}, fmt.Errorf("%w: existing CMS: %w", ErrInvalidInput, err)
 	}
 
 	req.Data = data

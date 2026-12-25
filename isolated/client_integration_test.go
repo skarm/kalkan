@@ -63,6 +63,9 @@ func TestSDKIsolatedClientsHaveIndependentSessions(t *testing.T) {
 			})
 		}
 	}
+	if errors.Is(failures[0], kalkan.ErrUnavailable) && errors.Is(failures[1], kalkan.ErrUnavailable) {
+		t.Skip("native loader unavailable in this build")
+	}
 	for index, err := range failures {
 		if err != nil {
 			t.Fatalf("Open/LoadKeyStore worker %d: %v", index, err)

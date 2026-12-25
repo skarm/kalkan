@@ -121,7 +121,7 @@ final class CrlValidation {
     }
 
     private static String distributionPointURL(X509Certificate certificate) throws Exception {
-        requireDirectDistributionPoints(certificate);
+        boolean hasURI = false;
         for (DistributionPoint point : distributionPoints(certificate)) {
             DistributionPointName name = point.getDistributionPoint();
             if (name == null || name.getType() != DistributionPointName.FULL_NAME) {
@@ -129,12 +129,20 @@ final class CrlValidation {
             }
             for (GeneralName general : GeneralNames.getInstance(name.getName()).getNames()) {
                 if (general.getTagNo() == GeneralName.uniformResourceIdentifier) {
-                    return DERIA5String.getInstance(general.getName()).getString();
+                    hasURI = true;
+                    String uri = DERIA5String.getInstance(general.getName()).getString();
+                    // Select a transport before fetching. Go still validates the
+                    // destination and a failed request never selects another URI.
+                    if (uri.regionMatches(true, 0, "http:", 0, 5)
+                            || uri.regionMatches(true, 0, "https:", 0, 6)) {
+                        return uri;
+                    }
                 }
             }
         }
         throw new Failure(
-                Failure.CRYPTO_ERROR, "Certificate has no supported CRL distribution point");
+                hasURI ? Failure.INVALID_ARGUMENT : Failure.CRYPTO_ERROR,
+                "Certificate has no supported CRL distribution point");
     }
 
     private static X509CRL selectNewest(

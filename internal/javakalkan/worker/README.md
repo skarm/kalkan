@@ -15,9 +15,9 @@ The archive uses sorted uncompressed entries with fixed metadata.
 
 The worker separates responsibilities:
 
-- `Main` initializes the provider and hands the original standard streams to `Protocol`.
+- `Main` hands the original standard streams to `Protocol`.
 - `Protocol` owns binary framing, response size limits and callbacks to Go; `Arguments` and `Failure` define the shared argument/error contract. The crypto classes use `EvidenceFetcher` for revocation and timestamp requests; URL policy and HTTP transport remain in Go.
-- `Session` routes operations and owns the per-client components.
+- `Session` initializes the provider, routes operations and owns the per-client components.
 - `KeyStoreState` owns private keys and their certificate chains. Loading a keystore leaves trusted certificates unchanged.
 - `CertificateValidation` owns trusted certificates, PKIX path building, revocation policy and the per-operation evidence cache. `CertificateWithoutTimeCheck` adapts certificates for explicit validity-check opt-out. `OcspValidation` checks responses and responder authorization; `CrlValidation` selects and checks applicable CRLs.
 - `CmsOperations` signs, verifies and extracts CMS data. `CmsSupport` handles signer ordering, certificate selection and signed attributes; `TimestampOperations` requests and validates signature timestamps. `CryptoSupport` contains shared algorithm selection and ASN.1 parsing.
@@ -25,11 +25,15 @@ The worker separates responsibilities:
 
 The process protocol is private to this Go module and its embedded worker. The parent Go package keeps process lifetime in `client.go`, frame encoding and callbacks in `protocol.go`, bounded reads in `input.go`, and HTTP in `network.go`. It owns both test layers: `*_sdk_test.go` uses the public API from external package `javakalkan_test`; SDK-independent tests exercise transport framing, cancellation and file/network behavior from package `javakalkan`. Shared fixtures remain in `internal/testfixture`.
 
-The `kalkan-java/7` handshake identifies the private protocol.
+The `kalkan-java/8` handshake identifies the private protocol.
 `protocol.txt` defines the version, limits, statuses, trust roles, revocation modes,
 canonicalization codes, signer selectors, network callback and
 operations. Operation rows list the opcode and name, followed by typed inputs,
-`->` and typed outputs. Update the version in the schema when field meanings
+`->` and typed outputs. Optional rules after `|` authorize callbacks in Go.
+Without rules an operation is offline. `session` uses the session revocation
+mode, `validation` uses the request mode, `append` requires existing CMS, and
+`timestamp` requires a timestamp request and permits TSA chain validation.
+An unexpected method or payload terminates the worker before HTTP. Update the version in the schema when field meanings
 change. The generator produces both bindings. Output fields require nonempty
 values unless their type ends in `?`. The Go reader validates UTF-8 before
 decoding textual replies, errors and callback arguments. Invalid frames or
@@ -50,6 +54,7 @@ booleans use `0` and `1`, and instants use signed decimal Unix milliseconds.
 An empty instant selects the current time. Zero selects the epoch.
 A certificate list uses one DER field per signer, in order, up to 64.
 Network callbacks allow 8192 bytes for a URL and 65536 for a request body.
+Failed fetches return a FetchStatus and an empty body. The worker maps URL, policy and size errors to invalid arguments and uses fixed diagnostic text.
 The worker checks limits before writing a frame so oversized requests fail
 without terminating the session.
 

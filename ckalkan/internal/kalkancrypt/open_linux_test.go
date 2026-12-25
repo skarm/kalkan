@@ -4,11 +4,33 @@ package kalkancrypt_test
 
 import (
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	kalkancrypt "github.com/skarm/kalkan/ckalkan/internal/kalkancrypt"
 )
+
+func TestConcurrentOpenPreservesLoaderDiagnostics(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for i := range 8 {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(dir, "missing-"+strconv.Itoa(i)+".so")
+			for range 16 {
+				ctx, err := kalkancrypt.Open(path)
+				if err == nil {
+					_ = ctx.Close()
+					t.Fatal("opened missing library")
+				}
+				if !strings.Contains(err.Error(), path) {
+					t.Fatalf("Open(%q) lost its loader diagnostic: %v", path, err)
+				}
+			}
+		})
+	}
+}
 
 func TestOpenReturnsErrorForMissingLibrary(t *testing.T) {
 	ctx, err := kalkancrypt.Open(filepath.Join(t.TempDir(), "missing-libkalkancrypt.so"))

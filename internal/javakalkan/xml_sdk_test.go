@@ -657,3 +657,28 @@ func TestJavaMalformedSignerCertificates(t *testing.T) {
 		check("LoadTrustedCertificate", true, c.LoadTrustedCertificate(ctx, kalkan.TrustedCertificate{Data: raw, Format: kalkan.CertificateDER, Type: kalkan.CertificateUser}))
 	}
 }
+
+func TestJavaXMLLegacyLabels(t *testing.T) {
+	c := javaXMLIntegrationClient(t, true)
+	ctx := t.Context()
+	signed, err := c.SignXML(ctx, kalkan.SignXMLRequest{XML: kalkan.Bytes([]byte("<x>ok</x>")), CertificateTimeCheck: kalkan.SkipCertificateTimeCheck})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range []string{"Cp1251", "windows-1251", "Cp1252", "ISO8859_1", "ISO8859-1", "MacRoman"} {
+		doc := bytes.Replace(signed.XML, []byte("UTF-8"), []byte(label), 1)
+		before := bytes.Clone(doc)
+		if bytes.Equal(doc, signed.XML) {
+			t.Fatal("missing encoding declaration")
+		}
+		if _, err := c.VerifyXML(ctx, kalkan.VerifyXMLRequest{XML: kalkan.Bytes(doc), CertificateTimeCheck: kalkan.SkipCertificateTimeCheck}); err != nil {
+			t.Errorf("%s: %v", label, err)
+		}
+		if certs, err := c.GetCertFromXML(ctx, kalkan.Bytes(doc)); err != nil || len(certs) != 1 {
+			t.Errorf("%s certificates: %v", label, err)
+		}
+		if !bytes.Equal(doc, before) {
+			t.Fatal("input modified")
+		}
+	}
+}

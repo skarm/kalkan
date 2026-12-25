@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/skarm/kalkan/internal/javakalkan"
 )
@@ -31,7 +32,7 @@ var (
 // present RFC 3161 signature timestamps. See WithJavaRevocation for CRL/offline.
 // It cannot be combined with WithLibraryPath. The vendor JAR is not bundled.
 func WithJavaProvider(path string) Option {
-	return func(c *config) { c.java.providerPath = path }
+	return func(c *config) { c.java.providerPath, c.java.providerSet = path, true }
 }
 
 // WithJavaExecutable sets the Java launcher used with WithJavaProvider.
@@ -52,9 +53,11 @@ func WithJavaXMLLibraries(paths ...string) Option {
 
 type javaConfig struct {
 	providerPath string
+	providerSet  bool
 	executable   string
 	xmlLibraries []string
 	revocation   *javaRevocationConfig
+	source       javakalkan.RevocationSource
 }
 
 type javaRevocationConfig struct {
@@ -65,7 +68,7 @@ type javaRevocationConfig struct {
 // WithJavaRevocation selects revocation checking for Java CMS, XML and ZIP verification,
 // including timestamp authority chains. The default is OCSP using WithOCSPURL.
 // OCSP source is a responder URL; CRL source is a file, directory, or HTTP(S)
-// URL. An empty CRL source uses certificate distribution points. Every non-root
+// URL. An empty CRL source selects the first HTTP(S) distribution point. Every non-root
 // certificate needs a current, authenticated good status; unavailable, unknown,
 // stale or invalid evidence fails verification. No network fallback is implicit.
 // CertificateValidationNone explicitly disables revocation checking, but keeps
@@ -76,24 +79,23 @@ func WithJavaRevocation(mode CertificateValidationMode, source string) Option {
 	return func(c *config) { c.java.revocation = &javaRevocationConfig{mode, source} }
 }
 
-func (c *javaConfig) validate(maxOutputBufferSize int) error {
-	for _, jar := range c.xmlLibraries {
-		if !filepath.IsAbs(jar) || strings.ContainsAny(jar, "\x00"+string(filepath.ListSeparator)) {
-			return fmt.Errorf("%w: Java XML library must be an absolute JAR path", ErrInvalidInput)
-		}
+func validateJavaJAR(field, path string) error {
+	if !filepath.IsAbs(path) || !utf8.ValidString(path) || strings.ContainsAny(path, "\x00"+string(filepath.ListSeparator)) {
+		return fmt.Errorf("%w: %s requires an absolute UTF-8 JAR path without NUL or classpath separators", ErrInvalidInput, field)
 	}
 
-	path, err := validateNativePathString("Java provider path", c.providerPath)
-	if err != nil {
+	return nil
+}
+
+func (c *javaConfig) validate(maxOutputBufferSize int) error {
+	if err := validateJavaJAR("Java provider", c.providerPath); err != nil {
 		return err
 	}
 
-	if !filepath.IsAbs(path) {
-		return fmt.Errorf("%w: absolute Java provider path is required", ErrInvalidInput)
-	}
-
-	if strings.ContainsRune(path, filepath.ListSeparator) {
-		return fmt.Errorf("%w: Java provider path contains a classpath separator", ErrInvalidInput)
+	for _, jar := range c.xmlLibraries {
+		if err := validateJavaJAR("Java XML library", jar); err != nil {
+			return err
+		}
 	}
 
 	if err := rejectEmbeddedNUL("Java executable", c.executable); err != nil {
@@ -117,15 +119,60 @@ func (c *javaConfig) validate(maxOutputBufferSize int) error {
 		if r.mode == CertificateValidationNone && r.source != "" {
 			return fmt.Errorf("%w: revocation source requires CRL or OCSP mode", ErrInvalidInput)
 		}
-
-		if r.source != "" && (r.mode == CertificateValidationOCSP || strings.Contains(r.source, "://")) {
-			if _, err := normalizeNativeHTTPURL("Java revocation URL", r.source); err != nil {
-				return err
-			}
-		}
 	}
 
 	return nil
+}
+
+func javaEndpoint(raw string) (string, error) {
+	value, err := javakalkan.NormalizeEndpoint(raw)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid Java HTTP endpoint", ErrInvalidInput)
+	}
+
+	return value, nil
+}
+
+func javaSource(mode CertificateValidationMode, raw string) (javakalkan.RevocationSource, error) {
+	if raw == "" {
+		return javakalkan.RevocationSource{}, nil
+	}
+
+	if mode == CertificateValidationCRL && !strings.Contains(raw, "://") {
+		return javakalkan.RevocationSource{Path: raw}, nil
+	}
+
+	endpoint, err := javaEndpoint(raw)
+
+	return javakalkan.RevocationSource{Endpoint: endpoint}, err
+}
+
+func (c *config) prepareJavaEndpoints() error {
+	var err error
+
+	c.tsaURL, err = javaEndpoint(c.tsaURL)
+	if err != nil {
+		return err
+	}
+
+	c.ocspURL, err = javaEndpoint(c.ocspURL)
+	if err != nil {
+		return err
+	}
+
+	if c.java.revocation == nil {
+		c.java.revocation = &javaRevocationConfig{mode: CertificateValidationOCSP}
+	}
+
+	r := c.java.revocation
+	if r.mode == CertificateValidationOCSP && r.source == "" {
+		c.java.source = javakalkan.RevocationSource{Endpoint: c.ocspURL}
+		return nil
+	}
+
+	c.java.source, err = javaSource(r.mode, r.source)
+
+	return err
 }
 
 func (c *javaConfig) requireProvider() error {

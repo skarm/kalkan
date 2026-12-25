@@ -299,6 +299,15 @@ func TestJavaCMSCRLValidation(t *testing.T) {
 	if requests.Load() < 2 {
 		t.Fatal("CRL did not check both signer and intermediate certificates")
 	}
+	t.Run("skip non-HTTP distribution points", func(t *testing.T) {
+		mixed := *pki
+		template := *pki.leaf.cert
+		template.CRLDistributionPoints = []string{"ldap://unused.invalid/issuer", server.URL + "/intermediate.crl"}
+		mixed.leaf = javaValidationIssue(t, &template, pki.intermediate)
+		req := request
+		req.Signature = kalkan.DER(mixed.cms(t, payload, "none"))
+		javaIntegrationVerify(t, client, req, payload)
+	})
 	t.Run("certificate URL obeys endpoint policy", func(t *testing.T) {
 		options := append(pki.trust(t), kalkan.WithJavaRevocation(kalkan.CertificateValidationCRL, ""),
 			kalkan.WithEndpointPolicy(kalkan.EndpointPolicy{AllowedHosts: []string{"crl.example"}}))
@@ -541,27 +550,47 @@ func TestJavaPublicProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	pki := newJavaValidationPKI(t, origin.URL)
-	cfg := kalkan.Proxy{Enabled: true, Address: " " + host + " ", Port: " " + port + " ", User: "user", Password: "pass"}
-	client := openJavaIntegrationClient(t, append(pki.trust(t), kalkan.WithProxy(cfg))...)
-	validate := func() {
-		t.Helper()
-		_, err := client.ValidateCertificate(t.Context(), kalkan.ValidateCertificateRequest{
-			Certificate: kalkan.DER(pki.leaf.cert.Raw), Mode: kalkan.CertificateValidationOCSP, RevocationSource: origin.URL + "/ocsp",
+	for _, spelling := range []string{port, "+" + port, "00" + port, " +00" + port + " "} {
+		t.Run(spelling, func(t *testing.T) {
+			cfg := kalkan.Proxy{Enabled: true, Address: " " + host + " ", Port: spelling, User: "user", Password: "pass"}
+			client := openJavaIntegrationClient(t, append(pki.trust(t), kalkan.WithProxy(cfg))...)
+			validate := func() {
+				t.Helper()
+				_, err := client.ValidateCertificate(t.Context(), kalkan.ValidateCertificateRequest{
+					Certificate: kalkan.DER(pki.leaf.cert.Raw), Mode: kalkan.CertificateValidationOCSP, RevocationSource: origin.URL + "/ocsp",
+				})
+				if err == nil {
+					t.Fatal("unexpected success with unavailable responder")
+				}
+			}
+			for _, address := range []string{"localhost:8080", "[::1", "[[localhost]]", "[127.0.0.1]", "::1]"} {
+				bad := cfg
+				bad.Address = address
+				if err := client.SetProxy(t.Context(), bad); !errors.Is(err, kalkan.ErrInvalidInput) {
+					t.Fatalf("invalid proxy %q: %v", address, err)
+				}
+			}
+			before, bypass := proxied.Load(), direct.Load()
+			validate()
+			if proxied.Load() == before || direct.Load() != bypass {
+				t.Fatal("WithProxy did not route through the proxy")
+			}
+			before = proxied.Load()
+			if err := client.SetProxy(t.Context(), kalkan.Proxy{}); err != nil {
+				t.Fatal(err)
+			}
+			validate()
+			if proxied.Load() != before || direct.Load() == bypass {
+				t.Fatal("SetProxy did not restore direct routing")
+			}
+			if err := client.SetProxy(t.Context(), cfg); err != nil {
+				t.Fatal(err)
+			}
+			bypass = direct.Load()
+			validate()
+			if proxied.Load() == before || direct.Load() != bypass {
+				t.Fatal("SetProxy did not route through the proxy")
+			}
 		})
-		if err == nil {
-			t.Fatal("unexpected success with unavailable responder")
-		}
-	}
-	validate()
-	before := proxied.Load()
-	if before == 0 || direct.Load() != 0 {
-		t.Fatal("WithProxy did not route through the proxy")
-	}
-	if err := client.SetProxy(t.Context(), kalkan.Proxy{}); err != nil {
-		t.Fatal(err)
-	}
-	validate()
-	if proxied.Load() != before || direct.Load() == 0 {
-		t.Fatal("SetProxy did not restore direct routing")
 	}
 }

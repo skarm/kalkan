@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -66,13 +67,20 @@ func runTestWorker(mode string) {
 		}
 		if opcode == 100 {
 			if string(args[0]) == "ok" {
-				write(0, args[1])
+				write(0, args[1], nil)
 			} else {
 				write(3, args[1])
 			}
 			continue
 		}
 		switch mode {
+		case "stderr":
+			info, err := os.Stderr.Stat()
+			if err != nil || info.Mode()&os.ModeNamedPipe != 0 {
+				write(wireCryptoError, []byte("worker stderr is not redirected directly to the null device"))
+				continue
+			}
+			write(wireSuccess, make([]byte, 32))
 		case "unexpected-ocsp":
 			write(wireSuccess, []byte("OK"), []byte{1})
 		case "missing-ocsp":
@@ -111,8 +119,9 @@ func runTestWorker(mode string) {
 			write(wireFetchRequest, []byte("GET"), []byte{0xff}, nil)
 		case "empty-list-item", "empty-signature":
 			write(wireSuccess, nil)
-		case "network":
-			write(5, []byte("POST"), []byte(os.Getenv("KALKAN_JAVA_TEST_URL")), []byte("OCSP request"))
+		case "network", "bad-get", "bad-method":
+			method := map[string]string{"network": "POST", "bad-get": "GET", "bad-method": "PUT"}[mode]
+			write(wireFetchRequest, []byte(method), []byte(os.Getenv("KALKAN_JAVA_TEST_URL")), []byte("OCSP request"))
 		case "hang":
 			// The parent must terminate this blocked process when ctx expires.
 			time.Sleep(time.Minute)
@@ -159,6 +168,16 @@ func testClient(t *testing.T, mode string) *Operation {
 	return c
 }
 
+func TestWorkerStderrDoesNotRequirePipeDrain(t *testing.T) {
+	c := testClient(t, "stderr")
+	if err := c.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.HashData(SHA256, Input{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCanceledOperationTerminatesSession(t *testing.T) {
 	c := testClient(t, "hang")
 	if err := c.Init(); err != nil {
@@ -176,7 +195,7 @@ func TestCanceledOperationTerminatesSession(t *testing.T) {
 	if !errors.Is(err, ErrWorkerFailed) || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("reuse = %v, want failed worker without previous deadline", err)
 	}
-	if err := c.SetProxy(Proxy{}); !errors.Is(err, ErrWorkerFailed) {
+	if err := c.SetProxy(nil); !errors.Is(err, ErrWorkerFailed) {
 		t.Fatalf("SetProxy after termination = %v, want failed worker", err)
 	}
 	select {
@@ -338,6 +357,29 @@ func TestMalformedWorkerResultsEndSession(t *testing.T) {
 	}
 }
 
+func TestWorkerPreservesTemporaryDirectoryThroughSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves parent components before symlinks")
+	}
+	c := testClient(t, "ok")
+	root := t.TempDir()
+	target := filepath.Join(root, "actual", "child")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", link+"/..")
+	if err := c.Init(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "actual", filepath.Base(c.directory), "worker.jar")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTemporaryClasspathSeparator(t *testing.T) {
 	c := testClient(t, "ok")
 	dir := filepath.Join(t.TempDir(), "time"+string(os.PathListSeparator)+"day")
@@ -449,5 +491,54 @@ func TestUnchangedCMSReplyEndsSession(t *testing.T) {
 		if out != nil || !errors.Is(err, ErrWorkerFailed) || !errors.Is(c.Err(), ErrWorkerFailed) {
 			t.Errorf("unchanged CMS returned %d bytes: %v session=%v", len(out), err, c.Err())
 		}
+	}
+}
+
+func TestWorkerExitInterruptsReadWithInheritedWriter(t *testing.T) {
+	request, input, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer request.Close()
+	defer input.Close()
+	output, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	defer writer.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	c := New(Config{MaxOutputSize: 4096}).WithContext(ctx)
+	c.input, c.output, c.reader = input, output, bufio.NewReader(output)
+	c.exited = make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.HashData(SHA256, Input{})
+		done <- err
+	}()
+
+	// The launcher exits after reading the request, while a descendant
+	// still holds the response pipe open.
+	var first [1]byte
+	if _, err := io.ReadFull(request, first[:]); err != nil {
+		t.Fatal(err)
+	}
+	close(c.exited)
+	if err := <-done; !errors.Is(err, ErrWorkerFailed) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Hash after worker exit = %v, want worker failure before deadline", err)
+	}
+}
+
+func TestWorkerExitPreservesCompletedProviderError(t *testing.T) {
+	c := New(Config{}).WithContext(t.Context())
+	done := make(chan workerReply, 1)
+	provider := &Error{Code: wireCryptoError, Message: "provider initialization failed"}
+	done <- workerReply{err: provider}
+
+	result, err := c.interruptExchange(done)
+	if err != nil || !errors.Is(result.err, provider) || !errors.Is(c.Err(), ErrWorkerFailed) {
+		t.Fatalf("exchange error = %v, reply = %v, session = %v", err, result.err, c.Err())
 	}
 }

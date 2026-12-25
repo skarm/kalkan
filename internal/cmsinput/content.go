@@ -18,8 +18,8 @@ func (f *fields) take(tag byte) (fields, bool) {
 		return fields{}, false
 	}
 
-	if f.ber && f.raw[1] == 0x80 && tag&0x20 != 0 {
-		body, rest, ok := indefiniteBody(f.raw[2:])
+	if f.ber {
+		body, rest, ok := berValue(f.raw)
 		if !ok {
 			return fields{}, false
 		}
@@ -46,17 +46,56 @@ func (f *fields) only(tag byte) (fields, bool) {
 	return v, ok && len(f.raw) == 0
 }
 
-func (f *fields) contentType(oid asn1.ObjectIdentifier) bool {
-	var got asn1.ObjectIdentifier
+// OID bodies, independent of the BER encoding of the length.
+const (
+	oidData       = "\x2a\x86\x48\x86\xf7\x0d\x01\x07\x01"
+	oidSignedData = "\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02"
+)
 
-	rest, err := asn1.Unmarshal(f.raw, &got)
-	if err != nil || oid != nil && !got.Equal(oid) {
+func (f *fields) contentType(oid string) bool {
+	value, ok := f.take(6)
+	if !ok || len(value.raw) == 0 {
 		return false
 	}
 
-	f.raw = rest
+	if oid != "" {
+		return string(value.raw) == oid
+	}
+	// Even an unknown content type must be a complete base-128 OID.
+	start := true
+	for _, b := range value.raw {
+		if start && b == 0x80 {
+			return false
+		}
 
-	return true
+		start = b&0x80 == 0
+	}
+
+	return start
+}
+
+var ErrUnsupportedAppend = errors.New("appending requires DER SignedData with id-data content")
+
+// ImplicitAppend returns a nil payload only for ordinary data. Once the
+// SignedData OID is present, bad framing must never select opaque signing.
+func ImplicitAppend(encoded []byte) (Document, []byte, error) {
+	body, _, ok := readHeader(encoded)
+
+	prefix := fields{raw: body, ber: true}
+	if !ok || encoded[0] != 0x30 || !prefix.contentType(oidSignedData) {
+		return Document{}, nil, nil
+	}
+
+	doc, err := appendDocument(encoded)
+	if err != nil {
+		return Document{}, nil, err
+	}
+
+	if doc.data == nil {
+		return Document{}, nil, errors.New("implicit append requires attached CMS data")
+	}
+
+	return doc, doc.data, nil
 }
 
 // Check requires a single SignedData containing id-data. Presence of [0],
@@ -82,10 +121,30 @@ func (doc Document) checkPayload(payload []byte, detached bool) error {
 	return nil
 }
 
-// Content returns a view into der, or nil for a detached signature.
-func Content(der []byte) ([]byte, error) {
-	doc, err := parse(der, signingDER)
-	return doc.data, err
+// appendDocument distinguishes unsupported representations from broken framing
+// without decoding evidence or allocating a copy of the encapsulated content.
+func appendDocument(encoded []byte) (Document, error) {
+	doc, err := parse(encoded, signingDER)
+	if err != nil {
+		if _, berErr := parse(encoded, inspectCMS); berErr == nil {
+			return Document{}, ErrUnsupportedAppend
+		}
+	}
+
+	return doc, err
+}
+
+func CheckAttached(encoded []byte) error {
+	doc, err := parse(encoded, inspectCMS)
+	if err != nil {
+		return err
+	}
+
+	if doc.data == nil {
+		return errors.New("missing attached CMS content")
+	}
+
+	return nil
 }
 
 // VerifiedContent reads eContent after provider verification. Unlike append,
@@ -109,7 +168,7 @@ func BeforeSigning(existing, payload []byte, detached bool) (Document, error) {
 		return Document{}, nil
 	}
 
-	doc, err := parse(existing, signingDER)
+	doc, err := appendDocument(existing)
 	if err != nil {
 		return Document{}, err
 	}
@@ -189,15 +248,16 @@ type parseMode uint8
 const (
 	signingDER parseMode = iota
 	verifiedCMS
+	inspectCMS
 )
 
 func parse(encoded []byte, mode parseMode) (Document, error) {
 	var doc Document
 
-	input := fields{raw: encoded, ber: mode == verifiedCMS}
+	input := fields{raw: encoded, ber: mode != signingDER}
 
 	info, ok := input.only(0x30)
-	if !ok || !info.contentType(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}) {
+	if !ok || !info.contentType(oidSignedData) {
 		return Document{}, errors.New("expected CMS SignedData")
 	}
 
@@ -211,21 +271,18 @@ func parse(encoded []byte, mode parseMode) (Document, error) {
 		return Document{}, errors.New("invalid CMS SignedData")
 	}
 
-	var version int
-
-	rest, err := asn1.Unmarshal(signed.raw, &version)
-	if err != nil {
+	version, ok := signed.take(2)
+	if !ok || len(version.raw) != 1 || version.raw[0] > 127 {
 		return Document{}, errors.New("invalid CMS version")
 	}
 
-	signed.raw = rest
 	if _, ok = signed.take(0x31); !ok {
 		return Document{}, errors.New("invalid CMS digest algorithms")
 	}
 
-	var requiredType asn1.ObjectIdentifier
+	var requiredType string
 	if mode == signingDER {
-		requiredType = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1}
+		requiredType = oidData
 	}
 
 	content, ok := signed.take(0x30)
@@ -265,6 +322,15 @@ func parse(encoded []byte, mode parseMode) (Document, error) {
 		if !ok {
 			return Document{}, errors.New("invalid constructed CMS octet string")
 		}
+
+		if mode == inspectCMS {
+			_, err := chunks.appendOctets(nil, 0)
+			doc.data = []byte{}
+
+			return doc, err
+		}
+
+		var err error
 
 		doc.data, err = chunks.appendOctets([]byte{}, 0)
 

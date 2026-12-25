@@ -10,13 +10,11 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
-	"os"
-	"strings"
 	"time"
 
 	"github.com/skarm/kalkan/ckalkan"
 	"github.com/skarm/kalkan/internal/certsig"
+	"github.com/skarm/kalkan/internal/fileinput"
 )
 
 // OCSPRevokedError reports an authenticated revoked status.
@@ -44,6 +42,11 @@ type ocspTrustProvider interface {
 }
 
 func (c *Client) validateCertificateOCSP(ctx context.Context, req ValidateCertificateRequest, input []byte, endpoint string) (*CertificateValidation, error) {
+	endpoint, err := nativeOCSPEndpoint(endpoint, c.config.endpointPolicy)
+	if err != nil {
+		return nil, err
+	}
+
 	certificate, err := parseOCSPCertificate(input)
 	if err != nil {
 		return nil, fmt.Errorf("%w: parse OCSP certificate: %w", ErrInvalidInput, err)
@@ -101,9 +104,9 @@ func (c *Client) validateCertificateOCSP(ctx context.Context, req ValidateCertif
 	}
 
 	if issuer == nil {
-		issuer = findOCSPIssuer(certificate, trusted)
-		if issuer == nil {
-			return nil, fmt.Errorf("%w: OCSP issuer not found in loaded certificates; supply Issuer", ErrInvalidInput)
+		issuer, err = findOCSPIssuer(ctx, certificate, trusted, c.configuredMaxInputSize())
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -152,55 +155,38 @@ func checkOCSPIssuer(certificate, issuer *x509.Certificate) error {
 	return certsig.CheckCertificateSignature(certificate, issuer)
 }
 
-func findOCSPIssuer(certificate *x509.Certificate, trusted []trustedCertificate) *x509.Certificate {
+func findOCSPIssuer(ctx context.Context, certificate *x509.Certificate, trusted []trustedCertificate, limit int64) (*x509.Certificate, error) {
+	if limit <= 0 || limit > kalkanOCSPMaxResponseBytes {
+		limit = kalkanOCSPMaxResponseBytes
+	}
+
 	for _, candidate := range trusted {
-		data, err := ocspTrustedCertificateBytes(candidate)
-		if err != nil {
-			continue
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		data := candidate.data
+		if candidate.path != "" {
+			// Bound issuer files independently of the native trust store.
+			var err error
+
+			data, err = fileinput.File(ctx, nil, candidate.path, limit, true)
+			if err != nil {
+				continue
+			}
 		}
 
 		issuer, err := parseOCSPCertificate(data)
 		if err == nil && checkOCSPIssuer(certificate, issuer) == nil {
-			return issuer
+			return issuer, nil
 		}
 	}
 
-	return nil
-}
-
-func ocspTrustedCertificateBytes(certificate trustedCertificate) ([]byte, error) {
-	if certificate.path == "" {
-		return certificate.data, nil
-	}
-
-	// A trust file is normally a few kilobytes.
-	// Bound file reads during issuer lookup outside the native trust store.
-	// Reject special files.
-	info, err := os.Stat(certificate.path)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	if !info.Mode().IsRegular() || info.Size() > kalkanOCSPMaxResponseBytes {
-		return nil, fmt.Errorf("OCSP issuer must be a regular certificate file of at most %d bytes", kalkanOCSPMaxResponseBytes)
-	}
-
-	file, err := os.Open(certificate.path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = file.Close() }()
-
-	data, err := io.ReadAll(io.LimitReader(file, kalkanOCSPMaxResponseBytes+1))
-	if err != nil {
-		return nil, err
-	}
-
-	if len(data) > kalkanOCSPMaxResponseBytes {
-		return nil, fmt.Errorf("OCSP issuer file exceeds %d bytes", kalkanOCSPMaxResponseBytes)
-	}
-
-	return data, nil
+	return nil, fmt.Errorf("%w: OCSP issuer not found in loaded certificates; supply Issuer", ErrInvalidInput)
 }
 
 func parseOCSPCertificate(data []byte) (*x509.Certificate, error) {
@@ -246,15 +232,12 @@ func (c *Client) fetchOCSP(ctx context.Context, endpoint string, body []byte) ([
 	proxy := c.config.proxy
 	c.mu.Unlock()
 
-	if proxy.Enabled {
-		// Proxy validation permits a leading plus, but URL ports contain digits only.
-		port := strings.TrimPrefix(strings.TrimSpace(proxy.Port), "+")
-		address := &url.URL{Scheme: "http", Host: net.JoinHostPort(strings.Trim(strings.TrimSpace(proxy.Address), "[]"), port)}
+	address, err := proxy.httpURL()
+	if err != nil {
+		return nil, err
+	}
 
-		if proxy.User != "" || proxy.Password != "" {
-			address.User = url.UserPassword(proxy.User, proxy.Password)
-		}
-
+	if address != nil {
 		transport.Proxy = http.ProxyURL(address)
 	}
 

@@ -16,12 +16,12 @@ func TestLocalCRLBundleLimit(t *testing.T) {
 		}
 	}
 	c := New(Config{MaxInputSize: 300}).WithContext(t.Context())
-	if _, _, err := c.revocationSource("crl", dir); !errors.Is(err, errEvidenceSize) {
+	if _, err := c.localCRLs(dir); !errors.Is(err, errEvidenceSize) {
 		t.Fatalf("combined CRL limit = %v", err)
 	}
 	c.cfg.MaxInputSize = 1024
-	source, bundle, err := c.revocationSource("crl", dir)
-	if err != nil || source != "" || bytes.Count(bundle, []byte("BEGIN X509 CRL")) != 2 {
+	bundle, err := c.localCRLs(dir)
+	if err != nil || bytes.Count(bundle, []byte("BEGIN X509 CRL")) != 2 {
 		t.Fatalf("CRL bundle = %q, %v", bundle, err)
 	}
 }
@@ -43,5 +43,14 @@ func TestCRLFramingConsumesEveryByte(t *testing.T) {
 		if _, err := appendCRLFile(nil, bad, 1024); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("accepted malformed bundle %q: %v", bad, err)
 		}
+	}
+}
+
+func TestCRLFramingBeforeLaunch(t *testing.T) {
+	op := testClient(t, "ok")
+	op.cfg.RevocationMode = RevocationModeCRL
+	op.cfg.RevocationSource = RevocationSource{Path: t.TempDir()}
+	if err := op.Init(); !errors.Is(err, ErrInvalidInput) || op.cmd != nil || op.directory != "" {
+		t.Fatalf("invalid local CRL reached launcher: %v", err)
 	}
 }

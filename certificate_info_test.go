@@ -1549,3 +1549,17 @@ func TestSignerCertificateLimitMatchesJavaProtocol(t *testing.T) {
 		t.Fatalf("signer limit %d differs from Java protocol limit %d", maxExtractedSignerCertificates, javakalkan.MaxCertificates)
 	}
 }
+
+func TestJavaAbsentCertificatePropertiesHaveNoOutput(t *testing.T) {
+	for _, field := range []CertificateInfoField{
+		CertificateInfoPolicy, CertificateInfoKeyUsage, CertificateInfoExtKeyUsage,
+		CertificateInfoAuthKeyID, CertificateInfoSubjKeyID,
+		CertificateInfoOCSPURL, CertificateInfoCRLURL, CertificateInfoDeltaCRLURL,
+	} {
+		var info CertificateInfo
+		size, err := readJavaProperty(&info, &x509.Certificate{}, field)
+		if err != nil || size != 0 || !reflect.DeepEqual(info, CertificateInfo{}) {
+			t.Errorf("absent field %x: size=%d, info=%+v, err=%v", field, size, info, err)
+		}
+	}
+}

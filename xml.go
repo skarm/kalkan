@@ -59,7 +59,8 @@ type VerifyXMLRequest struct {
 	// ExpectedBodyID binds verification to a SOAP Body wsu:Id. It is required for
 	// SOAP 1.1 and SOAP 1.2 and must be empty for non-SOAP XML.
 	ExpectedBodyID string
-	// Canonicalization selects the XML canonicalization algorithm.
+	// Canonicalization selects the native verification flag. Java validates
+	// this option but uses the algorithms declared in the signed XML.
 	Canonicalization XMLCanonicalization
 	// CertificateTimeCheck controls certificate-time validation.
 	CertificateTimeCheck CertificateTimeCheck
@@ -144,7 +145,7 @@ func (c *Client) SignXML(ctx context.Context, req SignXMLRequest) (*SignedXML, e
 	return &SignedXML{XML: out}, nil
 }
 
-// VerifyXML verifies req.XML and returns native diagnostics.
+// VerifyXML verifies req.XML and returns backend diagnostics.
 // A SOAP Body reference can omit Transforms or contain one exclusive
 // canonicalization Transform.
 // That transform can contain at most one InclusiveNamespaces parameter with a

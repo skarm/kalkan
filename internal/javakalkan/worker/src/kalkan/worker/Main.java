@@ -1,10 +1,7 @@
 package kalkan.worker;
 
-import kz.gov.pki.kalkan.jce.provider.KalkanProvider;
-
 import java.io.OutputStream;
 import java.io.PrintStream;
-import java.security.Security;
 
 /** Process entry point. Protocol bytes exclusively own the original stdout. */
 public final class Main {
@@ -13,12 +10,15 @@ public final class Main {
     public static void main(String[] args) throws Exception {
         Protocol protocol = new Protocol(System.in, System.out);
         System.setOut(new PrintStream(OutputStream.nullOutputStream()));
+        // Keep provider types out of Main so JVM verification can reach the
+        // protocol error handler even when the provider JAR is incomplete.
+        Session session;
         try {
-            Security.addProvider(new KalkanProvider());
+            session = Session.open(protocol, Boolean.parseBoolean(args[0]));
         } catch (RuntimeException | LinkageError e) {
             protocol.initializationFailed();
             return;
         }
-        protocol.serve(new Session(protocol, Boolean.parseBoolean(args[0])));
+        protocol.serve(session);
     }
 }

@@ -201,6 +201,7 @@ func TestProtocolRejectsInvalidDetailsBeforeReadingBlocks(t *testing.T) {
 		// A generic error with no causes, no sentinel bits, and text in block
 		// two, although the frame declares only one block.
 		{"invalid error reference", []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0}},
+		{"unused error block", append([]byte{1}, make([]byte, 24)...)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			h := metadataWriter{}

@@ -56,3 +56,18 @@ func TestJavaProviderWithoutXMLDependencies(t *testing.T) {
 		t.Fatalf("provider-only hash after XML rejection: %v", err)
 	}
 }
+
+func TestJavaProviderStartupDiagnostic(t *testing.T) {
+	requireJavaValidationProvider(t)
+	path := javaIntegrationFile(t, "invalid.jar", []byte("not a provider"))
+	client, err := kalkan.Open(t.Context(), kalkan.WithJavaProvider(path),
+		kalkan.WithJavaExecutable(os.Getenv("KALKANCRYPT_JAVA_EXECUTABLE")))
+	if client != nil {
+		_ = client.Close()
+		t.Fatal("opened an invalid provider")
+	}
+	var remote *kalkan.JavaError
+	if !errors.As(err, &remote) || remote.Operation != "Init" || errors.Is(err, kalkan.ErrJavaWorkerFailed) {
+		t.Fatalf("Open = %v, want a provider initialization error", err)
+	}
+}

@@ -455,6 +455,24 @@ func TestJavaNativeInterop(t *testing.T) {
 		{name: "Java-to-native", signer: java, verify: native},
 		{name: "native-to-Java", signer: native, verify: java},
 	} {
+		t.Run(direction.name+"/ZIP", func(t *testing.T) {
+			input := javaIntegrationFile(t, "payload.bin", payload)
+			signed, err := direction.signer.SignZIP(ctx, kalkan.SignZIPRequest{
+				InputPath: filepath.Dir(input), OutputPath: filepath.Join(t.TempDir(), "signed.zip"),
+				CertificateTimeCheck: kalkan.SkipCertificateTimeCheck,
+			})
+			if err != nil {
+				t.Fatalf("SignZIP: %v", err)
+			}
+			if _, err := direction.verify.VerifyZIP(ctx, kalkan.VerifyZIPRequest{
+				Path: signed.Path, CertificateTimeCheck: kalkan.SkipCertificateTimeCheck,
+			}); err != nil {
+				t.Fatalf("VerifyZIP: %v", err)
+			}
+			if !bytes.Equal(javaZIPEntries(t, signed.Path)["payload.bin"], payload) {
+				t.Fatal("ZIP payload changed")
+			}
+		})
 		for _, detached := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/detached=%t", direction.name, detached), func(t *testing.T) {
 				signed, err := direction.signer.SignCMS(ctx, kalkan.SignCMSRequest{
@@ -559,6 +577,135 @@ func TestJavaVerifyCMSAttachedEncodings(t *testing.T) {
 					t.Errorf("file=%t: unexpected payload or signer", src.Describe().File)
 				}
 			}
+		})
+	}
+}
+
+func TestJavaCMSAppendClassification(t *testing.T) {
+	requireJavaValidationProvider(t)
+	pki := newJavaValidationPKI(t, "http://unused.invalid")
+	c := openJavaIntegrationClient(t, pki.trust(t)...)
+	ctx := t.Context()
+	if err := c.LoadKeyStore(ctx, kalkan.KeyStore{Path: javaValidationKeyStore(t, pki.leaf), Password: "test-password"}); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("example\x00\x00")
+	der := pki.cms(t, payload, "none")
+	var outer asn1.RawValue
+	if _, err := asn1.Unmarshal(der, &outer); err != nil {
+		t.Fatal(err)
+	}
+	streaming := append(append([]byte{48, 128}, outer.Bytes...), 0, 0)
+	padded := append([]byte{48, 131, 0, byte(len(outer.Bytes) >> 8), byte(len(outer.Bytes))}, outer.Bytes...)
+	envelope := javaValidationCMS(t, pki.leaf, javaOIDData, payload, nil)
+	chunks := append([]byte{0x24, 0x80, 4, 7}, payload[:7]...)
+	chunks = append(chunks, 4, 2, 0, 0, 0, 0)
+	envelope.Content.ContentInfo = asn1.RawValue{FullBytes: javaValidationASN1(t, struct {
+		Type  asn1.ObjectIdentifier
+		Value asn1.RawValue
+	}{javaOIDData, asn1.RawValue{Class: 2, Tag: 0, IsCompound: true, Bytes: chunks}})}
+	for name, encoded := range map[string][]byte{
+		"DER":         der,
+		"indefinite":  streaming,
+		"long":        padded,
+		"constructed": javaValidationASN1(t, envelope),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if name != "DER" {
+				result, err := c.SignCMS(ctx, kalkan.SignCMSRequest{Data: kalkan.Bytes(payload), ExistingSignature: kalkan.DER(encoded)})
+				if result != nil || !errors.Is(err, kalkan.ErrJavaUnsupported) {
+					t.Errorf("explicit append: result=%t err=%v", result != nil, err)
+				}
+			}
+			for label, src := range map[string]kalkan.Source{
+				"binary": kalkan.DER(encoded),
+				"base64": kalkan.Base64([]byte(base64.StdEncoding.EncodeToString(encoded))),
+				"pem":    kalkan.PEM(pem.EncodeToMemory(&pem.Block{Type: "CMS", Bytes: encoded})),
+				"file":   kalkan.File(javaIntegrationFile(t, "a.cms", encoded)),
+				"raw":    kalkan.Bytes(encoded),
+			} {
+				t.Run(label, func(t *testing.T) {
+					v, err := c.VerifyCMS(ctx, kalkan.VerifyCMSRequest{Signature: src, SignerID: 1})
+					if err != nil || !bytes.Equal(v.SignerCert, pki.leaf.cert.Raw) || label == "file" && v.Data != nil || label != "file" && !bytes.Equal(v.Data, payload) {
+						t.Fatalf("verification: %v", err)
+					}
+					if label == "file" {
+						return
+					}
+					s, err := c.SignCMS(ctx, kalkan.SignCMSRequest{Data: src, IncludeCertificate: true})
+					if label != "raw" && name != "DER" {
+						if s != nil || !errors.Is(err, kalkan.ErrJavaUnsupported) {
+							t.Fatalf("unsupported append: result=%t err=%v", s != nil, err)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					want, count := payload, 2
+					if label == "raw" {
+						want, count = encoded, 1
+					}
+					certs, err := c.GetCertFromCMS(ctx, kalkan.DER(s.Data))
+					if err != nil || len(certs) != count {
+						t.Fatalf("signers=%d want %d: %v", len(certs), count, err)
+					}
+					javaIntegrationVerify(t, c, kalkan.VerifyCMSRequest{Signature: kalkan.DER(s.Data), SignerID: 1}, want)
+				})
+			}
+		})
+	}
+	for _, broken := range [][]byte{der[:len(der)-1], streaming[:len(streaming)-2], append(der, 0)} {
+		if s, err := c.SignCMS(ctx, kalkan.SignCMSRequest{Data: kalkan.DER(broken)}); s != nil || !errors.Is(err, kalkan.ErrInvalidInput) {
+			t.Errorf("malformed append: result=%t err=%v", s != nil, err)
+		}
+	}
+	if key, err := c.X509ExportCertificateFromStore(ctx); err != nil || !bytes.Equal(key.Raw, pki.leaf.cert.Raw) {
+		t.Fatalf("signing session lost: %v", err)
+	}
+}
+
+func TestJavaCMSMalformedEvidence(t *testing.T) {
+	requireJavaValidationProvider(t)
+	pki := newJavaValidationPKI(t, "http://unused.invalid")
+	c := openJavaIntegrationClient(t, pki.trust(t)...)
+	ctx := t.Context()
+	if err := c.LoadKeyStore(ctx, kalkan.KeyStore{Path: javaValidationKeyStore(t, pki.leaf), Password: "test-password"}); err != nil {
+		t.Fatal(err)
+	}
+	for tag, name := range []string{"certificate", "CRL", "eContent"} {
+		t.Run(name, func(t *testing.T) {
+			e := javaValidationCMS(t, pki.leaf, javaOIDData, []byte("payload"), nil)
+			field := asn1.RawValue{Class: 2, Tag: tag, IsCompound: true, Bytes: []byte{48, 0}}
+			switch tag {
+			case 2:
+				e.Content.ContentInfo = asn1.RawValue{FullBytes: javaValidationASN1(t, struct {
+					Type asn1.ObjectIdentifier
+					Data int `asn1:"explicit,tag:0"`
+				}{javaOIDData, 42})}
+			case 0:
+				e.Content.Certificates = field
+			default:
+				e.Content.CRLs = field
+			}
+			src := kalkan.DER(javaValidationASN1(t, e))
+			check := func(empty bool, err error) {
+				t.Helper()
+				if !empty || !errors.Is(err, kalkan.ErrInvalidInput) || errors.Is(err, kalkan.ErrJavaWorkerFailed) {
+					t.Errorf("empty=%t error=%v", empty, err)
+				}
+				if key, err := c.X509ExportCertificateFromStore(ctx); err != nil || !bytes.Equal(key.Raw, pki.leaf.cert.Raw) {
+					t.Fatalf("key lost: %v", err)
+				}
+			}
+			v, err := c.VerifyCMS(ctx, kalkan.VerifyCMSRequest{Signature: src})
+			check(v == nil, err)
+			certs, err := c.GetCertFromCMS(ctx, src)
+			check(certs == nil, err)
+			stamp, err := c.GetTimeFromSig(ctx, src)
+			check(stamp.IsZero(), err)
+			s, err := c.SignCMS(ctx, kalkan.SignCMSRequest{Data: src})
+			check(s == nil, err)
 		})
 	}
 }

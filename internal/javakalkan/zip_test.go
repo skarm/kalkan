@@ -41,6 +41,23 @@ func TestZIPOutputLimitAndExclusiveCreation(t *testing.T) {
 	}
 }
 
+func TestZIPDirectoryInputLimit(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a", "b"} {
+		if err := os.WriteFile(filepath.Join(dir, name), make([]byte, 600), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	op := New(Config{MaxInputSize: 1024}).WithContext(t.Context())
+	if _, err := op.zipSigningInputs(dir); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("oversized directory: %v", err)
+	}
+	op.cfg.MaxInputSize = 1200
+	if _, err := op.zipSigningInputs(dir); err != nil {
+		t.Fatalf("directory at input limit: %v", err)
+	}
+}
+
 func TestZIPInputBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -49,6 +66,8 @@ func TestZIPInputBoundaries(t *testing.T) {
 		limit   int64
 	}{
 		{"duplicate", []string{"data", "data"}, []byte("data"), 4096},
+		{"dotted I case alias", []string{"İ.txt", "i\u0307.txt"}, []byte("data"), 4096},
+		{"repeated dot alias", []string{"İ\u0307.txt", "i\u0307.txt"}, []byte("data"), 4096},
 		{"Greek case alias", []string{"Σ.txt", "ς.txt"}, []byte("data"), 4096},
 		{"canonical alias", []string{"café", "cafe\u0301"}, []byte("data"), 4096},
 		{"case alias", []string{"data", "DATA"}, []byte("data"), 4096},
@@ -285,7 +304,7 @@ func TestDirectoryInputsPreserveSymlinkParents(t *testing.T) {
 	if err != nil || string(entries.files["list.crl"]) != "0\x03\x02\x01\x01" {
 		t.Fatalf("ZIP inputs %v, %v", entries, err)
 	}
-	_, bundle, err := op.revocationSource("crl", source)
+	bundle, err := op.localCRLs(source)
 	if err != nil || !bytes.Contains(bundle, []byte("MAMCAQE=")) {
 		t.Fatalf("CRL bundle %q, %v", bundle, err)
 	}

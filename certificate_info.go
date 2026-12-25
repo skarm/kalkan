@@ -138,21 +138,21 @@ const (
 type CertificateInfoField uint64
 
 const (
-	// CertificateInfoSubject requests the native subject distinguished name.
+	// CertificateInfoSubject requests the subject distinguished name.
 	CertificateInfoSubject CertificateInfoField = 1 << iota
-	// CertificateInfoSerialNumber requests the native serial number.
+	// CertificateInfoSerialNumber requests the serial number.
 	CertificateInfoSerialNumber
-	// CertificateInfoValidFrom requests the native notBefore value.
+	// CertificateInfoValidFrom requests the notBefore value.
 	CertificateInfoValidFrom
-	// CertificateInfoValidUntil requests the native notAfter value.
+	// CertificateInfoValidUntil requests the notAfter value.
 	CertificateInfoValidUntil
-	// CertificateInfoIssuer requests the native issuer distinguished name.
+	// CertificateInfoIssuer requests the issuer distinguished name.
 	CertificateInfoIssuer
-	// CertificateInfoPolicy requests native certificate policy values.
+	// CertificateInfoPolicy requests certificate policy values.
 	CertificateInfoPolicy
-	// CertificateInfoKeyUsage requests native key usage values.
+	// CertificateInfoKeyUsage requests key usage values.
 	CertificateInfoKeyUsage
-	// CertificateInfoExtKeyUsage requests native extended key usage values.
+	// CertificateInfoExtKeyUsage requests extended key usage values.
 	CertificateInfoExtKeyUsage
 	// CertificateInfoAuthKeyID requests the authority key identifier.
 	CertificateInfoAuthKeyID
@@ -160,7 +160,7 @@ const (
 	CertificateInfoSubjKeyID
 	// CertificateInfoSignatureAlgorithm requests the signature algorithm.
 	CertificateInfoSignatureAlgorithm
-	// CertificateInfoPublicKey requests the native public key string.
+	// CertificateInfoPublicKey requests the public key string.
 	CertificateInfoPublicKey
 	// CertificateInfoOCSPURL requests the OCSP responder URL.
 	CertificateInfoOCSPURL
@@ -216,17 +216,7 @@ func (c *Client) X509ExportCertificateFromStore(ctx context.Context) (*x509.Cert
 	}
 
 	return withBackendResult(c, ctx, "X509ExportCertificateFromStore", func(ops backend) (*x509.Certificate, error) {
-		out, err := ops.ExportCertificate(ctx)
-		if err != nil {
-			return nil, err
-		}
-
-		cert, err := parseNativeCertificate(out)
-		if err != nil {
-			return nil, fmt.Errorf("kalkan: parse exported certificate: %w", err)
-		}
-
-		return cert, nil
+		return ops.ExportCertificate(ctx)
 	})
 }
 
@@ -313,7 +303,9 @@ func (c *Client) GetCertFromCMS(ctx context.Context, cms Source) ([]*x509.Certif
 
 // GetTimeFromSig returns the timestamp for signer 0, the first signer in
 // signature.
-// Extraction does not authenticate the CMS or TSA signature.
+// Neither backend verifies the document signature during extraction.
+// Java verifies the timestamp tokens and returns the earliest verified time.
+// Native extraction alone does not authenticate the TSA signature.
 // Verify the CMS with [Client.VerifyCMS] before you trust the returned time.
 //
 // The low-level [ckalkan.Client.GetTimeFromSig] method accepts a signer index.
@@ -338,8 +330,9 @@ func (c *Client) GetTimeFromSig(ctx context.Context, signature Source) (time.Tim
 }
 
 // GetCertFromXML returns one certificate per XML signature in source, in
-// document order.
-// It does not verify signatures or establish certificate trust.
+// document order. When several embedded certificates are present, Java
+// checks the signature over SignedInfo to identify the signer. Extraction
+// does not verify the referenced content or establish certificate trust.
 func (c *Client) GetCertFromXML(ctx context.Context, source Source) ([]*x509.Certificate, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -354,14 +347,12 @@ func (c *Client) GetCertFromXML(ctx context.Context, source Source) ([]*x509.Cer
 		return nil, err
 	}
 
-	value = xmlCertificateInput(value)
-
 	return withBackendResult(c, ctx, "GetCertFromXML", func(b backend) ([]*x509.Certificate, error) {
 		return b.XMLCertificates(ctx, value)
 	})
 }
 
-// GetSigAlgFromXML returns the native XML signature algorithm identifier in
+// GetSigAlgFromXML returns the XML signature algorithm identifier in
 // source.
 func (c *Client) GetSigAlgFromXML(ctx context.Context, source Source) (string, error) {
 	if ctx == nil {

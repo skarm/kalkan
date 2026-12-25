@@ -822,3 +822,17 @@ func (c *gateWaitContext) Done() <-chan struct{} {
 func (c *gateWaitContext) Err() error {
 	return nil
 }
+
+func TestOpenValidatesAllTrustInputsBeforeCreatingSession(t *testing.T) {
+	_, err := openWithBackendFactory(t.Context(), []Option{
+		WithLibraryPath(testLibraryPath()),
+		WithTrustedCertificate(TrustedCertificate{Data: []byte("first")}),
+		WithTrustedCertificate(TrustedCertificate{}),
+	}, func(config) (backend, error) {
+		t.Error("created session before validating all trust inputs")
+		return newNativeBackend(&fakeSDK{}), nil
+	})
+	if !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("Open = %v, want ErrInvalidInput", err)
+	}
+}

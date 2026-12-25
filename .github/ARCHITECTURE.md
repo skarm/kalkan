@@ -17,9 +17,10 @@ kalkan/                              typed application API and shared input poli
     │   └── worker/                  embedded worker JAR and protocol generator
     │       └── src/kalkan/worker/   Java keys, trust, CMS, XML, OCSP, CRL and timestamps
     ├── certinfo/                    structured certificate attributes
-    ├── cmsinput/                    DER SignedData framing and content binding
+    ├── cmsinput/                    DER/BER SignedData framing and content binding
     ├── peminput/                    strict single-block PEM decoding
     ├── soap/                        SOAP namespaces, envelope framing and sizing
+    ├── httpinput/                   shared HTTP endpoint syntax
     ├── fileinput/                   bounded, cancellable file reads
     ├── certsig/                     Go certificate and OCSP signature verification
     │   └── internal/gogost/         retained upstream verification primitives
@@ -48,11 +49,15 @@ flowchart TD
     kalkan --> nativebytes[internal/nativebytes]
     ckalkan --> nativebytes
     ckalkan --> abi[ckalkan/internal/kalkancrypt]
+    abi --> nativebytes
     kalkan --> certinfo
     kalkan --> cmsinput
     javakalkan --> cmsinput
     kalkan --> peminput
     javakalkan --> peminput
+    kalkan --> httpinput
+    javakalkan --> httpinput
+    kalkan --> text
     kalkan --> fileinput
     javakalkan --> fileinput
     javakalkan --> ckalkan
@@ -70,8 +75,9 @@ subject attributes.
 
 ## Root client and backend boundary
 
-`Open` applies options, validates configuration, creates a backend, initializes
-it and loads explicitly trusted certificates. Failed setup closes the created
+`Open` applies options, validates configuration and trust options, then creates
+a backend. Java snapshots trust files before worker startup. After initialization
+the client loads explicitly trusted certificates. Failed setup closes the created
 session. Each `Client` owns a call gate and diagnostics. The backend
 owns SDK state and successfully loaded trust. The native backend also owns
 the certificate PEM cache and checks the expanded size before encoding.
@@ -175,7 +181,7 @@ session. The original caller receives the context error and subsequent calls
 receive `ErrJavaWorkerFailed`. `worker/protocol.txt` defines the version, status codes, callbacks,
 limits, enum values, signer selectors and typed request and response fields. Generated Go and Java bindings share this layout. A malformed
 response ends the session. Operation decoders bind returned CMS content to the
-original DER, check the inserted XML signature's position, parent and unique reference target, and
+original DER or BER input, check the inserted XML signature's position, parent and unique reference target, and
 validate the optional certificate and OCSP fields. Unsupported profiles and
 input errors leave the session usable. The Go adapter splits local CRL files
 into individual DER objects before handing one PEM block per CRL to Java.

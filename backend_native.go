@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/skarm/kalkan/ckalkan"
+	"github.com/skarm/kalkan/internal/cmsinput"
 )
 
 type nativeSDK interface {
@@ -131,6 +132,11 @@ func (b *nativeBackend) LoadKeyStore(_ context.Context, store KeyStore) error {
 	return b.restoreTrustedCertificates()
 }
 
+// The native SDK reads paths itself and reuses them after changing keys.
+func (*nativeBackend) PrepareTrust(_ context.Context, cert trustedCertificate) (trustedCertificate, error) {
+	return cert, nil
+}
+
 func (b *nativeBackend) LoadTrustedCertificate(_ context.Context, cert trustedCertificate) error {
 	if err := loadNativeTrustedCertificate(b.sdk, cert); err != nil {
 		return err
@@ -164,6 +170,15 @@ func nativeCheckTime(at time.Time) (int64, error) {
 }
 
 func (b *nativeBackend) ValidateCertificate(_ context.Context, input validationInput) (*CertificateValidation, error) {
+	if input.mode == CertificateValidationOCSP && input.source != "" {
+		endpoint, err := nativeOCSPEndpoint(input.source, input.policy)
+		if err != nil {
+			return nil, err
+		}
+
+		input.source = endpoint
+	}
+
 	if input.explicitDER {
 		if err := validateCertificatePEMInputSize(len(input.certificate), input.maxSize); err != nil {
 			return nil, err
@@ -265,10 +280,6 @@ func (b *nativeBackend) SetTSAURL(_ context.Context, url string) error { return 
 
 func (b *nativeBackend) SetProxy(_ context.Context, p Proxy) error { return b.sdk.SetProxy(p.native()) }
 
-func (b *nativeBackend) ExportCertificate(context.Context) ([]byte, error) {
-	return b.sdk.X509ExportCertificateFromStore("", ckalkan.CertDER)
-}
-
 // All settings have been validated by the root client before dispatch.
 func nativeTimeFlag(check CertificateTimeCheck) ckalkan.Flag {
 	if check == SkipCertificateTimeCheck {
@@ -323,6 +334,12 @@ func (b *nativeBackend) SignHash(_ context.Context, req SignHashRequest) ([]byte
 }
 
 func (b *nativeBackend) SignCMS(ctx context.Context, req preparedCMS) ([]byte, error) {
+	if !req.ExistingSignature.isZero() {
+		if err := cmsinput.Check(req.ExistingSignature.data, req.Data.data, req.Detached); err != nil {
+			return nil, fmt.Errorf("%w: existing CMS: %w", ErrInvalidInput, err)
+		}
+	}
+
 	// Detached SignedData has no payload to compare. Authenticate it against
 	// the prepared bytes under the same session gate before entering SignData.
 	if req.Detached && !req.ExistingSignature.isZero() {

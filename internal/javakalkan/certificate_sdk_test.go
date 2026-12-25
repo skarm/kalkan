@@ -262,6 +262,11 @@ func TestJavaSubjectWhitespaceAndLimits(t *testing.T) {
 	}
 	for _, limit := range []int{3, 4} {
 		limited := openJavaIntegrationClient(t, kalkan.WithMaxOutputBufferSize(limit))
+		absent, err := limited.X509CertificateGetInfoFields(t.Context(), cert,
+			kalkan.CertificateInfoOCSPURL|kalkan.CertificateInfoCRLURL|kalkan.CertificateInfoDeltaCRLURL)
+		if err != nil || absent.OCSPURL != "" || absent.CRLURL != "" || absent.DeltaCRLURL != "" {
+			t.Fatalf("absent certificate URLs with limit %d: %+v, %v", limit, absent, err)
+		}
 		got, err := limited.X509CertificateGetInfoFields(t.Context(), cert, kalkan.CertificateInfoSubjectCountry)
 		if limit == len("C=KZ") {
 			if err != nil || got.SubjectCountry != "KZ" {

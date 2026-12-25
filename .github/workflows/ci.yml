@@ -329,6 +329,17 @@ jobs:
       - name: Java SDK integration tests including XML and WS-Security
         run: go test -count=1 -timeout=5m ./...
 
+      - name: Verify native and Java interoperability
+        if: matrix.os == 'ubuntu-latest' && matrix.java == '17'
+        env:
+          KALKANCRYPT_LIBRARY: ${{ github.workspace }}/.local/kcsdk/linux/libkalkancryptwr-64.so
+          LD_LIBRARY_PATH: ${{ github.workspace }}/.local/kcsdk/linux
+          CGO_ENABLED: '1'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libltdl7 libpcsclite1
+          go test -count=1 -timeout=5m -v -run '^TestJavaNativeInterop$' ./internal/javakalkan
+
       - name: Java SDK race tests
         if: matrix.os == 'ubuntu-latest' && matrix.java == '26'
         run: go test -race -shuffle=on -count=1 -timeout=5m ./...

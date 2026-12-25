@@ -13,6 +13,7 @@ import (
 
 // Request fields are assembled by generated bindings from worker/protocol.txt.
 type request struct {
+	network                     callbackPolicy
 	name                        string
 	opcode                      int32
 	outputs                     int
@@ -73,16 +74,13 @@ func (c *Operation) exchange(operation request) ([][]byte, error) {
 			}
 
 			fetch := decodeFetch(values)
-			body, fetchErr := c.fetch(fetch.Method, fetch.URL, fetch.Body)
 
-			replyStatus := "ok"
-			if fetchErr != nil {
-				replyStatus = "error"
-				// Do not send URLs, response bodies or credentials to diagnostics.
-				body = []byte("revocation retrieval failed: " + safeFetchError(fetchErr))
+			if !operation.network.permits(c.cfg, fetch) {
+				return nil, errors.New("unexpected worker network callback")
 			}
 
-			if err := c.writeFrame(wireFetchResponse, (wireFetchReply{Status: replyStatus, Body: body}).encode()); err != nil {
+			reply := fetchReply(c.fetch(fetch.Method, fetch.URL, fetch.Body))
+			if err := c.writeFrame(wireFetchResponse, reply.encode()); err != nil {
 				return nil, err
 			}
 

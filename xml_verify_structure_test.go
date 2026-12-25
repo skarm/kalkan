@@ -491,3 +491,39 @@ func TestVerifyXMLRejectsNestedSignedInfo(t *testing.T) {
 		t.Fatalf("root VerifyXML error = %v, want structural SignedInfo rejection", err)
 	}
 }
+
+func TestXMLRootScanPreservesEncodingAndSOAPPolicy(t *testing.T) {
+	for _, tc := range []struct{ label, value, want string }{
+		{"windows-1251", "\xcf\xf0\xe8\xe2\xe5\xf2", "Привет"},
+		{"ISO-8859-1", "caf\xe9", "café"},
+	} {
+		prefix := `<?xml version="1.0" encoding="` + tc.label + `"?>`
+		doc := []byte(prefix + "<" + tc.value + "/>")
+		root, err := xmlDocumentRoot(doc)
+		if err != nil || root.Local != tc.want {
+			t.Fatalf("%s root: %v %v", tc.label, root, err)
+		}
+		soap := []byte(prefix + `<s:Envelope xmlns:s="` + xmlnsSOAP + `" name="` + tc.value + `"/>`)
+		if err := validateXMLVerificationStructure(soap, ""); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("legacy SOAP accepted: %v", err)
+		}
+	}
+}
+
+func TestXMLRootProviderEncodingFallback(t *testing.T) {
+	const prefix = `<?xml version="1.0" encoding="Cp1251"?>`
+	for _, body := range []string{
+		`<s:Envelope xmlns:s="` + xmlnsSOAP + `"/>`,
+		`<s:Envelope xmlns:s="` + xmlnsSOAP12 + `"/>`,
+		`<root title="Привет"/>`,
+		prefix + `<root/>`,
+	} {
+		if err := validateXMLVerificationStructure([]byte(prefix+body), ""); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("accepted %q: %v", body, err)
+		}
+	}
+	doc := []byte(prefix + "<root>\xcf\xf0</root>")
+	if err := validateXMLVerificationStructure(doc, ""); err != nil {
+		t.Fatal(err)
+	}
+}

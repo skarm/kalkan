@@ -2,7 +2,7 @@ package javakalkan
 
 import (
 	"bytes"
-	"encoding/asn1"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
@@ -49,23 +49,28 @@ func (c *Operation) SignCMS(req SignRequest) ([]byte, error) {
 	existing := req.Existing
 	implicit := false
 
-	if len(existing) == 0 && !req.Detached && req.Data.Encoding != Raw {
+	var before cmsinput.Document
+	if len(existing) != 0 {
+		before, err = cmsinput.BeforeSigning(existing, payload, req.Detached)
+	} else if !req.Detached && req.Data.Encoding != Raw {
 		candidate := data
 		if req.Data.Encoding == PEM {
 			candidate, _ = decodeSinglePEM(data)
 		}
 
-		if isCMSSignedData(candidate) {
-			payload, err = cmsinput.Content(candidate)
-			if err != nil || payload == nil {
-				return nil, fmt.Errorf("%w: implicit append requires attached CMS data", ErrInvalidInput)
-			}
+		var content []byte
 
+		before, content, err = cmsinput.ImplicitAppend(candidate)
+		if content != nil {
+			payload = content
 			data, existing, implicit = nil, candidate, true
 		}
 	}
 
-	before, err := cmsinput.BeforeSigning(existing, payload, req.Detached)
+	if errors.Is(err, cmsinput.ErrUnsupportedAppend) {
+		return nil, unsupported(err.Error())
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("%w: existing CMS: %w", ErrInvalidInput, err)
 	}
@@ -89,21 +94,6 @@ func (c *Operation) SignCMS(req SignRequest) ([]byte, error) {
 	}
 
 	return c.outputBytes("SignCMS", fields.Signature, req.SignOptions)
-}
-
-// Identify only the ContentInfo type here. The worker parses the complete CMS,
-// authenticates its existing signers and extracts its attached content.
-func isCMSSignedData(encoded []byte) bool {
-	var envelope asn1.RawValue
-	if _, err := asn1.Unmarshal(encoded, &envelope); err != nil || envelope.Class != asn1.ClassUniversal || envelope.Tag != asn1.TagSequence || !envelope.IsCompound {
-		return false
-	}
-
-	var contentType asn1.ObjectIdentifier
-
-	_, err := asn1.Unmarshal(envelope.Bytes, &contentType)
-
-	return err == nil && contentType.Equal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2})
 }
 
 func (c *Operation) SignHash(req SignOptions, hash []byte) ([]byte, error) {
@@ -166,7 +156,7 @@ func (c *Operation) decodeVerification(req wireVerifyCMS, fields wireVerifyCMSRe
 	}
 
 	if len(fields.SignerCert) > 0 {
-		if err := c.checkCertificates(fields.SignerCert); err != nil {
+		if _, err := c.certificates(fields.SignerCert); err != nil {
 			return result, err
 		}
 	}
@@ -182,6 +172,10 @@ func (c *Operation) decodeVerification(req wireVerifyCMS, fields wireVerifyCMSRe
 		}
 
 		result.Data = fields.Data
+	} else if !req.Detached {
+		if err := cmsinput.CheckAttached(req.Signature); err != nil {
+			return result, unsupported("cannot read attached CMS content")
+		}
 	}
 
 	result.SignerCert, result.Info = fields.SignerCert, fields.Info
@@ -189,11 +183,11 @@ func (c *Operation) decodeVerification(req wireVerifyCMS, fields wireVerifyCMSRe
 	return result, nil
 }
 
-func (c *Operation) CMSCertificates(source Input) ([][]byte, error) {
+func (c *Operation) CMSCertificates(source Input) ([]*x509.Certificate, error) {
 	return c.cmsCertificates(source, wireAllSigners)
 }
 
-func (c *Operation) cmsCertificates(source Input, signID int) ([][]byte, error) {
+func (c *Operation) cmsCertificates(source Input, signID int) ([]*x509.Certificate, error) {
 	der, err := c.inputBytes(source, true)
 	if err != nil {
 		return nil, err
@@ -211,11 +205,7 @@ func (c *Operation) cmsCertificates(source Input, signID int) ([][]byte, error) 
 		return nil, c.fail(errors.New("unexpected CMS certificate count"))
 	}
 
-	if err := c.checkCertificates(fields.Certificates...); err != nil {
-		return nil, err
-	}
-
-	return fields.Certificates, nil
+	return c.certificates(fields.Certificates...)
 }
 
 func (c *Operation) GetTimeFromSig(source Input) (time.Time, error) {

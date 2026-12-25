@@ -16,9 +16,11 @@ type backend interface {
 	SetTSAURL(context.Context, string) error
 	SetProxy(context.Context, Proxy) error
 	LoadKeyStore(context.Context, KeyStore) error
+	// PrepareTrust may run before Init and must not contact the provider.
+	PrepareTrust(context.Context, trustedCertificate) (trustedCertificate, error)
 	LoadTrustedCertificate(context.Context, trustedCertificate) error
 	ValidateCertificate(context.Context, validationInput) (*CertificateValidation, error)
-	ExportCertificate(context.Context) ([]byte, error)
+	ExportCertificate(context.Context) (*x509.Certificate, error)
 	CertificateInfo(context.Context, certificateQuery) (*CertificateInfo, error)
 	Hash(context.Context, HashRequest) ([]byte, error)
 	SignHash(context.Context, SignHashRequest) ([]byte, error)
@@ -58,7 +60,7 @@ type trustedCertificate struct {
 type backendFactory func(config) (backend, error)
 
 func openBackend(cfg config) (backend, error) {
-	if cfg.java.providerPath != "" {
+	if cfg.java.providerSet {
 		return newJavaBackend(cfg), nil
 	}
 
@@ -66,8 +68,8 @@ func openBackend(cfg config) (backend, error) {
 }
 
 func (c *config) validateBackend() error {
-	if c.java.providerPath != "" {
-		if c.libraryPath != "" {
+	if c.java.providerSet {
+		if c.librarySet {
 			return fmt.Errorf("%w: choose either WithLibraryPath or WithJavaProvider", ErrInvalidInput)
 		}
 
@@ -83,13 +85,4 @@ func (c *config) validateBackend() error {
 	}
 
 	return c.validateLibraryPath()
-}
-
-func (c *config) startupEndpointPolicy() *EndpointPolicy {
-	if c.java.providerPath != "" {
-		// Java validates each actual request, including certificate-derived URLs.
-		return nil
-	}
-
-	return c.endpointPolicy
 }

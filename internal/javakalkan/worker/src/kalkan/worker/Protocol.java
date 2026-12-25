@@ -10,8 +10,6 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.URI;
-import java.net.URISyntaxException;
 import java.security.NoSuchAlgorithmException;
 import java.security.cert.CertificateExpiredException;
 import java.security.cert.CertificateNotYetValidException;
@@ -21,6 +19,13 @@ import java.util.Arrays;
 final class Protocol implements EvidenceFetcher {
     private final DataInputStream input;
     private final DataOutputStream output;
+    // Framing errors must escape the operation exception mapping and end the session.
+    private static final class CallbackError extends IOException {
+        CallbackError() {
+            super("Invalid network callback response");
+        }
+    }
+
     private int callbacks;
     private int maxOutput = 64 * 1024 * 1024;
 
@@ -71,6 +76,8 @@ final class Protocol implements EvidenceFetcher {
             writeResponse(output, Wire.SUCCESS, response);
         } catch (Failure e) {
             writeFailure(e.status, e.getMessage());
+        } catch (CallbackError e) {
+            throw e;
         } catch (CertificateExpiredException e) {
             writeFailure(Failure.CRYPTO_ERROR, "Certificate has expired");
         } catch (CertificateNotYetValidException e) {
@@ -109,53 +116,51 @@ final class Protocol implements EvidenceFetcher {
         if (url.length() > Wire.MAX_TEXT || body.length > Wire.MAX_FETCH_BODY) {
             throw new Failure(Failure.INVALID_ARGUMENT, "Network request exceeds protocol limits");
         }
-        validateEndpoint(url);
+        if (url.isEmpty()) {
+            throw new Failure(
+                    Failure.CRYPTO_ERROR, "Certificate has no configured revocation endpoint");
+        }
         byte[][] request = new Wire.Fetch(method, url, body).encode();
         if (request[Wire.FETCH_URL_INDEX].length > Wire.MAX_TEXT) {
             throw new Failure(Failure.INVALID_ARGUMENT, "Network URL exceeds protocol limit");
         }
-        writeResponse(output, Wire.FETCH_REQUEST, request);
-
-        int opcode = input.readInt();
-        Wire.FetchReply response = Wire.FetchReply.decode(readRequest(input));
-        if (opcode != Wire.FETCH_RESPONSE) {
-            throw new Failure(Failure.INVALID_ARGUMENT, "Invalid revocation transport response");
+        Wire.FetchReply response;
+        try {
+            writeResponse(output, Wire.FETCH_REQUEST, request);
+            if (input.readInt() != Wire.FETCH_RESPONSE) {
+                throw new CallbackError();
+            }
+            response = Wire.FetchReply.decode(readRequest(input));
+        } catch (IOException | Failure invalid) {
+            throw new CallbackError();
         }
-        if (!response.Status().equals("ok")) {
-            throw new Failure(
-                    Failure.CRYPTO_ERROR,
-                    "Revocation response could not be fetched: " + Arguments.string(response.Body()));
+        if (!Wire.FETCH_STATUS_OK.equals(response.Status()) && response.Body().length != 0) {
+            throw new CallbackError();
+        }
+        // A failed callback carries only a status. Diagnostics must never
+        // include caller URLs, response bytes or transport exception messages.
+        switch (response.Status()) {
+            case Wire.FETCH_STATUS_OK -> { }
+            case Wire.FETCH_STATUS_POLICY ->
+                    throw new Failure(Failure.INVALID_ARGUMENT, "Endpoint rejected by URL policy");
+            case Wire.FETCH_STATUS_INVALID_URL ->
+                    throw new Failure(Failure.INVALID_ARGUMENT, "Invalid network endpoint");
+            case Wire.FETCH_STATUS_LIMIT ->
+                    throw new Failure(Failure.INVALID_ARGUMENT, "Response exceeds input size limit");
+            case Wire.FETCH_STATUS_HTTP ->
+                    throw new Failure(Failure.CRYPTO_ERROR, "HTTP response is not successful");
+            case Wire.FETCH_STATUS_TIMEOUT ->
+                    throw new Failure(Failure.CRYPTO_ERROR, "Network timeout");
+            case Wire.FETCH_STATUS_CANCELED ->
+                    throw new Failure(Failure.CRYPTO_ERROR, "Network request canceled");
+            case Wire.FETCH_STATUS_NETWORK ->
+                    throw new Failure(Failure.CRYPTO_ERROR, "Network failure");
+            default -> throw new CallbackError();
         }
         if (response.Body().length == 0) {
             throw new Failure(Failure.CRYPTO_ERROR, "Revocation server returned an empty response");
         }
         return response.Body();
-    }
-
-    private static void validateEndpoint(String url) throws Failure {
-        if (url.isEmpty()) {
-            throw new Failure(
-                    Failure.CRYPTO_ERROR, "Certificate has no configured revocation endpoint");
-        }
-
-        URI endpoint;
-        try {
-            endpoint = new URI(url);
-        } catch (URISyntaxException e) {
-            throw new Failure(Failure.CRYPTO_ERROR, "Invalid certificate revocation URL");
-        }
-
-        String scheme = endpoint.getScheme();
-        boolean http = "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
-        if (!http
-                || endpoint.getHost() == null
-                || endpoint.getUserInfo() != null
-                || endpoint.getFragment() != null) {
-            throw new Failure(
-                    Failure.CRYPTO_ERROR,
-                    "Revocation endpoint must be an absolute HTTP or HTTPS URL without"
-                            + " credentials");
-        }
     }
 
     private static byte[][] readRequest(DataInputStream input) throws IOException, Failure {
@@ -195,5 +200,8 @@ final class Protocol implements EvidenceFetcher {
 
     void initializationFailed() throws IOException {
         writeFailure(Failure.CRYPTO_ERROR, "Kalkan Java provider initialization failed");
+        // The parent closes stdin after reading the failure. Keep the process
+        // alive until then so exit cannot interrupt delivery of the reply.
+        input.transferTo(OutputStream.nullOutputStream());
     }
 }

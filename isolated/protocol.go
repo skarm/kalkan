@@ -327,7 +327,8 @@ func (e *payloadEncoder) finish() (wirePayload, error) {
 
 type payloadDecoder struct {
 	metadataReader
-	blocks []binaryBlock
+	blocks   []binaryBlock
+	consumed uint32
 }
 
 func decodePayload(payload wirePayload) payloadDecoder {
@@ -340,17 +341,33 @@ func (d *payloadDecoder) bytes() []byte {
 		return nil
 	}
 
-	if uint64(ref) > uint64(len(d.blocks)) {
+	// Each nonzero reference owns the next block in encoding order.
+	// Repeated references would alias independent inputs or results.
+	if ref != d.consumed+1 || uint64(ref) > uint64(len(d.blocks)) {
 		d.err = fmt.Errorf("%w: invalid binary block reference", ErrProtocol)
 		return nil
 	}
 
-	block := d.blocks[ref-1]
+	block := d.blocks[d.consumed]
+	d.consumed++
+
 	if block.text != "" {
 		return []byte(block.text)
 	}
 
 	return block.data
+}
+
+func (d *payloadDecoder) finish() error {
+	if err := d.metadataReader.finish(); err != nil {
+		return err
+	}
+
+	if int(d.consumed) != len(d.blocks) {
+		return fmt.Errorf("%w: unused binary blocks", ErrProtocol)
+	}
+
+	return nil
 }
 
 func (d *payloadDecoder) text() string { return string(d.bytes()) }
@@ -428,8 +445,14 @@ func readMessage(reader io.Reader) (message, error) {
 	result.Error = details.decodeError(0)
 	result.Observations = details.observations()
 
-	if err := details.finish(); err != nil {
+	// A successful frame's blocks belong to the operation decoder.
+	// A failed operation carries only error blocks and observations.
+	if err := details.metadataReader.finish(); err != nil {
 		return message{}, err
+	}
+
+	if result.Error != nil && (len(result.Payload.metadata) != 0 || int(details.consumed) != len(details.blocks)) {
+		return message{}, fmt.Errorf("%w: unexpected payload alongside error", ErrProtocol)
 	}
 
 	for i := range result.Payload.blocks {

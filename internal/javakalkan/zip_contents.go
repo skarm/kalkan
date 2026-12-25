@@ -17,10 +17,22 @@ const (
 )
 
 // Original names are signed verbatim. Only the collision index is normalized.
-// Lowercase first to retain the dotted-I aliases accepted by case-insensitive
-// filesystems. Full folding also merges final sigma and other case variants.
+// Fold before handling dotted I so both U+0130 and its full fold (i plus
+// combining dot) also collide with plain i on case-insensitive filesystems.
 func zipNameKey(name string) string {
-	return norm.NFC.String(cases.Fold().String(strings.ToLower(norm.NFC.String(name))))
+	folded := cases.Fold().String(norm.NFC.String(name))
+	afterI := false
+	key := strings.Map(func(r rune) rune {
+		if afterI && r == '\u0307' {
+			return -1
+		}
+
+		afterI = r == 'i'
+
+		return r
+	}, folded)
+
+	return norm.NFC.String(key)
 }
 
 func safeZIPName(name string) bool {

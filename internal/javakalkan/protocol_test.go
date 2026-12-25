@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Exercise the actual generated request masks against an independent reading
@@ -29,6 +31,7 @@ func TestProtocolReplyContracts(t *testing.T) {
 	seen := 0
 	for _, row := range strings.Split(string(schema), "\n") {
 		left, right, ok := strings.Cut(row, "->")
+		right, _, _ = strings.Cut(right, "|")
 		if !ok {
 			continue
 		}
@@ -102,5 +105,53 @@ func checkReplyContract(t *testing.T, req request, spec []string) {
 		check("empty "+field, values, !strings.HasSuffix(field, "?"))
 		values[i] = []byte{0xff}
 		check("non-UTF8 "+field, values, strings.HasSuffix(field, ":text"))
+	}
+}
+
+// Exercise the embedded worker with deliberately malformed host replies.
+// This test-only hook lets the external SDK tests supply their generated PKI.
+func CheckCallbackReplies(t *testing.T, root, intermediate, leaf []byte) {
+	t.Helper()
+	for _, tc := range []struct {
+		name   string
+		opcode int32
+		fields [][]byte
+	}{
+		{"opcode", wireHashCode, [][]byte{[]byte(FetchStatusOK), nil}},
+		{"status", wireFetchResponse, [][]byte{[]byte("unknown"), nil}},
+		{"error payload", wireFetchResponse, [][]byte{[]byte(FetchStatusPolicy), []byte("unexpected")}},
+		{"field count", wireFetchResponse, [][]byte{[]byte(FetchStatusOK)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := New(Config{ProviderPath: os.Getenv("KALKANCRYPT_JAVA_PROVIDER"), Executable: os.Getenv("KALKANCRYPT_JAVA_EXECUTABLE"), MaxOutputSize: 1 << 20}).WithContext(t.Context())
+			defer c.Close()
+			if err := c.Init(); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.LoadTrustedDER(root, TrustRoleRoot); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.LoadTrustedDER(intermediate, TrustRoleIntermediate); err != nil {
+				t.Fatal(err)
+			}
+			req := wireValidateCertificate{Mode: RevocationModeOCSP, Certificate: leaf, Source: "http://unused.invalid"}.request()
+			if err := c.writeFrame(req.opcode, req.fields); err != nil {
+				t.Fatal(err)
+			}
+			if code, _, err := c.readFrame(req.outputs); err != nil || code != wireFetchRequest {
+				t.Fatalf("expected callback: %d %v", code, err)
+			}
+			if err := c.writeFrame(tc.opcode, tc.fields); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-c.exited:
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker survived malformed reply")
+			}
+			if _, err := c.reader.ReadByte(); !errors.Is(err, io.EOF) {
+				t.Fatalf("unexpected operation reply: %v", err)
+			}
+		})
 	}
 }

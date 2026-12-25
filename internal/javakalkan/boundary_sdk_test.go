@@ -37,7 +37,16 @@ func TestJavaStrictTextAndNetworkLimits(t *testing.T) {
 	requireJavaValidationProvider(t)
 	pki := newJavaValidationPKI(t, "http://unused.invalid")
 	store := javaValidationKeyStore(t, pki.leaf)
-	client := openJavaIntegrationClient(t, kalkan.WithTSAURL("http://127.0.0.1:1/"+strings.Repeat("a", 8192)))
+	oversized := "http://127.0.0.1:1/" + strings.Repeat("a", 8192)
+	invalid, err := kalkan.Open(t.Context(), kalkan.WithJavaProvider(os.Getenv("KALKANCRYPT_JAVA_PROVIDER")), kalkan.WithTSAURL(oversized))
+	if invalid != nil {
+		invalid.Close()
+		t.Fatal("oversized TSA URL accepted")
+	}
+	if !errors.Is(err, kalkan.ErrInvalidInput) {
+		t.Fatalf("oversized startup URL: %v", err)
+	}
+	client := openJavaIntegrationClient(t, pki.trust(t)...)
 	dir := t.TempDir()
 	valid := filepath.Join(dir, "key\ufffd.p12")
 	if err := os.Rename(store, valid); err != nil {
@@ -55,9 +64,9 @@ func TestJavaStrictTextAndNetworkLimits(t *testing.T) {
 	if err := client.LoadKeyStore(t.Context(), kalkan.KeyStore{Path: valid, Password: "test-password"}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := client.SignCMS(t.Context(), kalkan.SignCMSRequest{Data: kalkan.Bytes([]byte("payload")), Timestamp: true, CertificateTimeCheck: kalkan.SkipCertificateTimeCheck})
+	_, err = client.ValidateCertificate(t.Context(), kalkan.ValidateCertificateRequest{Mode: kalkan.CertificateValidationOCSP, Certificate: kalkan.DER(pki.leaf.cert.Raw), RevocationSource: oversized})
 	if !errors.Is(err, kalkan.ErrInvalidInput) || errors.Is(err, kalkan.ErrJavaWorkerFailed) {
-		t.Fatalf("oversized callback URL: %v", err)
+		t.Fatalf("oversized per-request URL: %v", err)
 	}
 	if _, err := client.Hash(t.Context(), kalkan.HashRequest{Data: kalkan.Bytes([]byte{0xff})}); err != nil {
 		t.Fatalf("binary hash after rejected callback: %v", err)

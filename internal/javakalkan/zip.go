@@ -35,7 +35,7 @@ func (c *Operation) GetCertFromZipFile(filename string, signerID int) ([]byte, e
 		return nil, err
 	}
 
-	return certs[0], nil
+	return certs[0].Raw, nil
 }
 
 func (c *Operation) SignZIP(path, destination, alias string, skipTime bool) error {

@@ -18,6 +18,8 @@ import kz.gov.pki.kalkan.asn1.cms.ContentInfo;
 import kz.gov.pki.kalkan.asn1.cms.SignedData;
 import kz.gov.pki.kalkan.asn1.cms.SignerInfo;
 import kz.gov.pki.kalkan.asn1.x509.Time;
+import kz.gov.pki.kalkan.jce.provider.cms.CMSException;
+import kz.gov.pki.kalkan.jce.provider.cms.CMSProcessableByteArray;
 import kz.gov.pki.kalkan.jce.provider.cms.CMSSignedData;
 import kz.gov.pki.kalkan.jce.provider.cms.SignerInformation;
 
@@ -36,7 +38,16 @@ import java.util.Set;
 final class CmsSupport {
     private CmsSupport() {}
 
-    static ContentInfo parseSignedData(byte[] encoded) throws Failure {
+    record ParsedCMS(SignedData signed, CMSSignedData cms, List<SignerInformation> signers,
+                     List<X509Certificate> embedded) {}
+
+    static ParsedCMS metadata(byte[] encoded) throws Exception {
+        return parseSignedData(encoded, null, false);
+    }
+
+    // A null payload is reserved for metadata, which accepts either content form.
+    static ParsedCMS parseSignedData(byte[] encoded, byte[] payload, boolean detached)
+            throws Exception {
         try (ASN1InputStream input = new ASN1InputStream(encoded)) {
             ContentInfo content = ContentInfo.getInstance(input.readObject());
             if (content == null || input.readObject() != null
@@ -50,10 +61,17 @@ final class CmsSupport {
             if (signed.getEncapContentInfo() == null || signed.getSignerInfos() == null) {
                 throw new Failure(INVALID_ARGUMENT, "Incomplete CMS SignedData");
             }
-            for (int i = 0; i < signed.getSignerInfos().size(); i++) {
-                SignerInfo.getInstance(signed.getSignerInfos().getObjectAt(i));
+            var contentBytes = signed.getEncapContentInfo().getContent();
+            if (contentBytes != null && !(contentBytes.getDERObject() instanceof ASN1OctetString)) {
+                throw new Failure(INVALID_ARGUMENT, "CMS eContent must be an OCTET STRING");
             }
-            return content;
+            if (payload != null && detached == (contentBytes != null)) {
+                throw new Failure(INVALID_ARGUMENT, "Detached flag does not match the CMS container");
+            }
+            CMSSignedData cms = detached
+                    ? new CMSSignedData(new CMSProcessableByteArray(payload), content)
+                    : new CMSSignedData(content);
+            return new ParsedCMS(signed, cms, orderedSigners(cms, signed), embeddedCertificates(cms));
         } catch (IOException | RuntimeException error) {
             // The provider uses unchecked exceptions for malformed ASN.1 sequences.
             throw new Failure(INVALID_ARGUMENT, "Malformed CMS SignedData");
@@ -66,20 +84,26 @@ final class CmsSupport {
         return content.toByteArray();
     }
 
-    static List<X509Certificate> embeddedCertificates(CMSSignedData cms) throws Exception {
+    private static List<X509Certificate> embeddedCertificates(CMSSignedData cms) throws Exception {
         List<X509Certificate> certificates = new ArrayList<>();
-        for (Object entry :
-                cms.getCertificatesAndCRLs("Collection", PROVIDER).getCertificates(null)) {
-            certificates.add((X509Certificate) entry);
+        // The SDK decodes both certificate and CRL choices lazily, after SignedData.
+        // Keep provider setup and signature verification outside this error mapping.
+        try {
+            for (Object entry :
+                    cms.getCertificatesAndCRLs("Collection", PROVIDER).getCertificates(null)) {
+                certificates.add((X509Certificate) entry);
+            }
+        } catch (CMSException | IllegalArgumentException | ClassCastException error) {
+            throw new Failure(INVALID_ARGUMENT, "Malformed CMS certificate or CRL");
         }
         return certificates;
     }
 
     static List<X509Certificate> availableCertificates(
-            CertificateValidation validation, CMSSignedData cms) throws Exception {
+            CertificateValidation validation, ParsedCMS parsed) throws Exception {
         Set<X509Certificate> certificates = new LinkedHashSet<>(validation.availableCertificates());
-        if (cms != null) {
-            certificates.addAll(embeddedCertificates(cms));
+        if (parsed != null) {
+            certificates.addAll(parsed.embedded());
         }
         return new ArrayList<>(certificates);
     }
@@ -103,7 +127,7 @@ final class CmsSupport {
         return match;
     }
 
-    static List<SignerInformation> orderedSigners(CMSSignedData cms, ContentInfo content)
+    private static List<SignerInformation> orderedSigners(CMSSignedData cms, SignedData signed)
             throws Exception {
         // The SDK returns signers through a HashMap; certificate IDs follow wire order.
         Map<SignerInfo, ArrayDeque<SignerInformation>> indexed = new HashMap<>();
@@ -113,7 +137,7 @@ final class CmsSupport {
                     .add(signer);
         }
 
-        ASN1Set encodedSigners = SignedData.getInstance(content.getContent()).getSignerInfos();
+        ASN1Set encodedSigners = signed.getSignerInfos();
         List<SignerInformation> ordered = new ArrayList<>();
         for (int index = 0; index < encodedSigners.size(); index++) {
             SignerInfo signer = SignerInfo.getInstance(encodedSigners.getObjectAt(index));

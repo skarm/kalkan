@@ -66,7 +66,7 @@ type SignCMSRequest struct {
 	// OutputFormat selects the CMS output representation. The zero value
 	// returns raw DER CMS bytes.
 	OutputFormat CMSOutputFormat
-	// CertificateTimeCheck controls native certificate-time validation for the
+	// CertificateTimeCheck controls certificate-time validation for the
 	// new signature.
 	CertificateTimeCheck CertificateTimeCheck
 }
@@ -151,7 +151,7 @@ func (c *Client) SignCMS(ctx context.Context, req SignCMSRequest) (*CMS, error) 
 	return &CMS{Data: out}, nil
 }
 
-// VerifyCMS verifies req.Signature and returns native diagnostics.
+// VerifyCMS verifies req.Signature and returns backend diagnostics.
 // The result can also contain decoded data and a signer certificate.
 //
 // The Linux SDK cannot reliably verify empty CMS payloads.

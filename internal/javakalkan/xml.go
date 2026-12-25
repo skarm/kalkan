@@ -1,5 +1,7 @@
 package javakalkan
 
+import "crypto/x509"
+
 type XMLRequest struct {
 	Alias, SignNodeID, ParentSignNode, ParentNamespace string
 	XML                                                []byte
@@ -50,17 +52,13 @@ func (c *Operation) SignWSSE(req XMLRequest) ([]byte, error) {
 	return c.decodeSignedXML(req, wireSignXMLReply{XML: result.XML, Previous: "0", Inserted: "0"}, true)
 }
 
-func (c *Operation) XMLCertificates(xml []byte) ([][]byte, error) {
+func (c *Operation) XMLCertificates(xml []byte) ([]*x509.Certificate, error) {
 	reply, err := wireGetCertFromXML{XML: xml}.call(c)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := c.checkCertificates(reply.Certificates...); err != nil {
-		return nil, err
-	}
-
-	return reply.Certificates, nil
+	return c.certificates(reply.Certificates...)
 }
 
 func (c *Operation) GetSigAlgFromXML(xml []byte) (string, error) {

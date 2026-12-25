@@ -4,7 +4,10 @@ import static kalkan.worker.Arguments.utf8;
 import static kalkan.worker.CryptoSupport.PROVIDER;
 import static kalkan.worker.CryptoSupport.hashName;
 
+import kz.gov.pki.kalkan.jce.provider.KalkanProvider;
+
 import java.security.MessageDigest;
+import java.security.Security;
 import java.util.Date;
 
 /** Routes protocol operations to session-owned keys, trust policy, CMS and optional XML. */
@@ -18,7 +21,12 @@ final class Session {
     private final boolean xmlEnabled;
     private XmlSupport xml;
 
-    Session(Protocol transport, boolean xmlEnabled) {
+    static Session open(Protocol transport, boolean xmlEnabled) {
+        Security.addProvider(new KalkanProvider());
+        return new Session(transport, xmlEnabled);
+    }
+
+    private Session(Protocol transport, boolean xmlEnabled) {
         this.transport = transport;
         validation = new CertificateValidation(keys, transport);
         cms = new CmsOperations(keys, validation, transport);
@@ -122,7 +130,7 @@ final class Session {
         String alias = input.Alias();
         boolean includeContent = input.IncludeContent();
         return cms.verify(
-                CmsSupport.parseSignedData(cmsData), content, detached, signerID,
+                cmsData, content, detached, signerID,
                 skipCertificateTime, alias, includeContent);
     }
 
