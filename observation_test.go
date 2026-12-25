@@ -19,32 +19,30 @@ import (
 func TestObserverReportsSafeOutcomesWithoutChangingErrors(t *testing.T) {
 	const secret = "https://user:password@private.example/path?token=secret"
 	for _, test := range []struct {
-		name         string
-		err          error
-		expectedCode ckalkan.ErrorCode
-		wantClass    string
-		wantCode     ckalkan.ErrorCode
+		name      string
+		err       error
+		wantClass string
+		wantCode  ckalkan.ErrorCode
 	}{
 		{name: "success", wantClass: "none"},
 		{name: "native", err: &ckalkan.KalkanError{Code: ckalkan.ErrorVerifySign, Message: secret}, wantClass: "native_failure", wantCode: ckalkan.ErrorVerifySign},
 		{name: "plain", err: errors.New(secret), wantClass: "operation_failure"},
 		{name: "output limit", err: &ckalkan.OutputBufferLimitError{Operation: secret, Requested: 2, Limit: 1}, wantClass: "output_limit", wantCode: ckalkan.ErrorBufferTooSmall},
-		{name: "expected", err: &ckalkan.KalkanError{Code: ckalkan.ErrorCertNotFound, Message: secret}, expectedCode: ckalkan.ErrorCertNotFound, wantClass: "expected_status", wantCode: ckalkan.ErrorCertNotFound},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var logs bytes.Buffer
 				var observation OperationObservation
 				var count int
-				client := &Client{library: &fakeNative{}, logger: slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})), config: runtimeConfig{observer: func(_ context.Context, event OperationObservation) { observation = event; count++ }}}
-				result, err := withLockedLibraryResult(client, context.Background(), "TestOperation", func(initializer) (int, error) {
+				client := &Client{session: newNativeBackend(&fakeSDK{}), logger: slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})), config: runtimeConfig{observer: func(_ context.Context, event OperationObservation) { observation = event; count++ }}}
+				result, err := withBackendResult(client, context.Background(), "TestOperation", func(backend) (int, error) {
 					time.Sleep(time.Millisecond)
 					return 7, test.err
-				}, test.expectedCode)
+				})
 				if result != 7 || !errors.Is(err, test.err) {
 					t.Fatalf("public result/error changed: result=%d, same error=%t", result, errors.Is(err, test.err))
 				}
-				if count != 1 || observation.Operation != "TestOperation" || observation.ErrorClass != test.wantClass || observation.NativeCode != test.wantCode || observation.Expected != (test.expectedCode != 0) {
+				if count != 1 || observation.Operation != "TestOperation" || observation.ErrorClass != test.wantClass || observation.NativeCode != test.wantCode || observation.Expected {
 					t.Fatalf("observation = %+v, count = %d", observation, count)
 				}
 				if observation.NativeDuration != time.Millisecond || observation.QueueWait != 0 || observation.TotalDuration != time.Millisecond {
@@ -59,9 +57,6 @@ func TestObserverReportsSafeOutcomesWithoutChangingErrors(t *testing.T) {
 				if test.wantCode != 0 && !strings.Contains(logs.String(), test.wantCode.Hex()) {
 					t.Fatalf("missing native code: %s", logs.String())
 				}
-				if test.expectedCode != 0 && !strings.Contains(logs.String(), `"level":"DEBUG"`) {
-					t.Fatalf("expected status logged above Debug: %s", logs.String())
-				}
 			})
 		})
 	}
@@ -70,18 +65,18 @@ func TestObserverReportsSafeOutcomesWithoutChangingErrors(t *testing.T) {
 func TestObserverMeasuresCanceledQueueWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		events := make(chan OperationObservation, 1)
-		client := &Client{library: &fakeNative{}, config: runtimeConfig{observer: func(_ context.Context, event OperationObservation) { events <- event }}}
-		_, gate, err := client.lockLibrary(context.Background())
+		client := &Client{session: newNativeBackend(&fakeSDK{}), config: runtimeConfig{observer: func(_ context.Context, event OperationObservation) { events <- event }}}
+		_, gate, err := client.acquireBackend(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer releaseLibraryGate(gate)
+		defer releaseCallGate(gate)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		queued := &observedQueueContext{Context: ctx, waiting: make(chan struct{})}
 		result := make(chan error, 1)
 		go func() {
-			result <- withLockedLibrary(client, queued, "Queued", func(initializer) error {
+			result <- withBackend(client, queued, "Queued", func(backend) error {
 				t.Error("canceled waiter entered native call")
 				return nil
 			})
@@ -104,20 +99,20 @@ func TestObserverSeparatesQueueNativeAndCallbackTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var observation OperationObservation
 		client := &Client{
-			library: &fakeNative{hashDataFunc: func(ckalkan.HashAlgorithm, ckalkan.Flag, []byte) ([]byte, error) {
+			session: newNativeBackend(&fakeSDK{hashDataFunc: func(ckalkan.HashAlgorithm, ckalkan.Flag, []byte) ([]byte, error) {
 				time.Sleep(3 * time.Millisecond)
 				return []byte("digest"), nil
-			}},
+			}}),
 			config: runtimeConfig{observer: func(_ context.Context, event OperationObservation) {
 				time.Sleep(7 * time.Millisecond)
 				observation = event
 			}},
 		}
-		_, gate, err := client.lockLibrary(context.Background())
+		_, gate, err := client.acquireBackend(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
-		unblock := sync.OnceFunc(func() { releaseLibraryGate(gate) })
+		unblock := sync.OnceFunc(func() { releaseCallGate(gate) })
 		defer unblock()
 		queued := &observedQueueContext{Context: context.Background(), waiting: make(chan struct{})}
 		type hashResult struct {
@@ -174,19 +169,19 @@ func TestObserverDoesNotHoldNativeGate(t *testing.T) {
 	defer releaseOnce.Do(func() { close(release) })
 	var observed atomic.Int32
 	var calls atomic.Int32
-	client := &Client{library: &fakeNative{initFunc: func() error {
+	client := &Client{session: newNativeBackend(&fakeSDK{initFunc: func() error {
 		if calls.Add(1) == 2 {
 			close(secondNative)
 		}
 		return nil
-	}}, config: runtimeConfig{observer: func(context.Context, OperationObservation) {
+	}}), config: runtimeConfig{observer: func(context.Context, OperationObservation) {
 		if observed.Add(1) == 1 {
 			close(entered)
 			<-release
 		}
 	}}}
 	call := func() error {
-		return withLockedLibrary(client, context.Background(), "Init", func(native initializer) error { return native.Init() })
+		return withBackend(client, context.Background(), "Init", func(native backend) error { return native.Init(context.Background()) })
 	}
 	firstDone := make(chan error, 1)
 	go func() { firstDone <- call() }()
@@ -211,7 +206,7 @@ func TestCloseObserverRunsAfterSavedResultAndGateRelease(t *testing.T) {
 		exited := make(chan struct{})
 		var releaseOnce sync.Once
 		defer releaseOnce.Do(func() { close(release) })
-		client := &Client{library: &fakeNative{closeFunc: func() error { time.Sleep(time.Millisecond); return nativeErr }}, config: runtimeConfig{observer: func(_ context.Context, event OperationObservation) { entered <- event; <-release; close(exited) }}}
+		client := &Client{session: newNativeBackend(&fakeSDK{closeFunc: func() error { time.Sleep(time.Millisecond); return nativeErr }}), config: runtimeConfig{observer: func(_ context.Context, event OperationObservation) { entered <- event; <-release; close(exited) }}}
 		closed := make(chan error, 1)
 		go func() { closed <- client.Close() }()
 		event := awaitTestEvent(t, entered, "Close observer")
@@ -223,7 +218,7 @@ func TestCloseObserverRunsAfterSavedResultAndGateRelease(t *testing.T) {
 		}
 		select {
 		case <-client.gate:
-			releaseLibraryGate(client.gate)
+			releaseCallGate(client.gate)
 		default:
 			t.Fatal("Close observer holds native gate")
 		}
@@ -237,7 +232,7 @@ func TestCloseObserverRunsAfterSavedResultAndGateRelease(t *testing.T) {
 
 func TestWithObserverCoversOpenSetupAndClose(t *testing.T) {
 	events := make(chan OperationObservation, 4)
-	client, err := openWithLibraryFactory(context.Background(), []Option{WithLibraryPath(testLibraryPath()), WithObserver(func(_ context.Context, event OperationObservation) { events <- event })}, func(config) (closer, error) { return &fakeNative{}, nil })
+	client, err := openWithBackendFactory(context.Background(), []Option{WithLibraryPath(testLibraryPath()), WithObserver(func(_ context.Context, event OperationObservation) { events <- event })}, func(config) (backend, error) { return newNativeBackend(&fakeSDK{}), nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,4 +247,21 @@ func TestWithObserverCoversOpenSetupAndClose(t *testing.T) {
 	if event := awaitTestEvent(t, events, "Close"); event.Operation != "Close" {
 		t.Fatalf("operation = %q, want Close", event.Operation)
 	}
+}
+
+func TestCloseObserverIncludesQueueWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		events := make(chan OperationObservation, 1)
+		client := &Client{session: newNativeBackend(&fakeSDK{closeFunc: func() error { time.Sleep(time.Second); return nil }}), config: runtimeConfig{observer: func(_ context.Context, e OperationObservation) { events <- e }}}
+		gate := client.callGateLocked()
+		<-gate
+		go func() { time.Sleep(7 * time.Second); releaseCallGate(gate) }()
+		if err := client.Close(); err != nil {
+			t.Fatal(err)
+		}
+		event := <-events
+		if event.QueueWait != 7*time.Second || event.NativeDuration != time.Second || event.TotalDuration != 8*time.Second {
+			t.Fatalf("Close: %+v", event)
+		}
+	})
 }

@@ -29,7 +29,8 @@ func TestSignZIPAtomicOutput(t *testing.T) {
 			inputPath := writeTestZIPInput(t, outDir, "payload.txt")
 			outputPath := filepath.Join(outDir, "signed.zip")
 			var stagedDir string
-			native := &fakeNative{zipConSignFunc: func(req ckalkan.ZipConSignRequest) error {
+			var classes []string
+			native := &fakeSDK{zipConSignFunc: func(req ckalkan.ZipConSignRequest) error {
 				stagedDir = req.OutDir
 				if stagedDir == outDir || filepath.Dir(stagedDir) != outDir {
 					t.Fatalf("staging directory = %q, want private sibling of output", stagedDir)
@@ -60,14 +61,21 @@ func TestSignZIPAtomicOutput(t *testing.T) {
 				}
 				return nil
 			}}
-			client, err := openWithLibraryFactory(context.Background(), []Option{
-				WithLibraryPath(testLibraryPath()), WithAtomicZIPOutput(),
-			}, func(config) (closer, error) { return native, nil })
+			client, err := openWithBackendFactory(context.Background(), []Option{
+				WithLibraryPath(testLibraryPath()), WithAtomicZIPOutput(), WithObserver(func(_ context.Context, o OperationObservation) {
+					if o.Operation == "SignZIP" {
+						classes = append(classes, o.ErrorClass)
+					}
+				}),
+			}, func(config) (backend, error) { return newNativeBackend(native), nil })
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer client.Close()
 			result, err := client.SignZIP(context.Background(), SignZIPRequest{InputPath: inputPath, OutputPath: outputPath})
+			if len(classes) != 1 || test.competingOutput && classes[0] != "invalid_input" || test.nativeFailure && classes[0] != "operation_failure" || err == nil && classes[0] != "none" {
+				t.Fatalf("observation %v, err %v", classes, err)
+			}
 			switch {
 			case test.nativeFailure:
 				if !errors.Is(err, nativeErr) || result != nil {

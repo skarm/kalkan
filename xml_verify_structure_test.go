@@ -69,13 +69,13 @@ func TestVerifyXMLSOAPBinding(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			nativeCalls := 0
-			native := &fakeNative{
+			native := &fakeSDK{
 				verifyXMLFunc: func(string, ckalkan.Flag, []byte) (string, error) {
 					nativeCalls++
 					return "Verify - OK", nil
 				},
 			}
-			client := &Client{library: native}
+			client := &Client{session: newNativeBackend(native)}
 
 			verification, err := client.VerifyXML(context.Background(), VerifyXMLRequest{
 				XML:            Bytes([]byte(test.document)),
@@ -122,7 +122,7 @@ func TestVerifyXMLPreservesSOAPBOM(t *testing.T) {
 			t.Run(version.name+"/"+declaration.name, func(t *testing.T) {
 				document := []byte("\ufeff" + declaration.xml + strings.ReplaceAll(validSignedSOAP("#TheBody", ""), xmlnsSOAP, version.namespace))
 				calls := 0
-				client := &Client{library: &fakeNative{
+				client := &Client{session: newNativeBackend(&fakeSDK{
 					verifyXMLFunc: func(_ string, _ ckalkan.Flag, input []byte) (string, error) {
 						calls++
 						if !bytes.Equal(input, document) {
@@ -130,7 +130,7 @@ func TestVerifyXMLPreservesSOAPBOM(t *testing.T) {
 						}
 						return "Verify - OK", nil
 					},
-				}}
+				})}
 				result, err := client.VerifyXML(context.Background(), VerifyXMLRequest{
 					XML:            Bytes(document),
 					ExpectedBodyID: "TheBody",
@@ -316,12 +316,12 @@ func TestVerifyXMLSOAPBodyTransformPolicy(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			nativeCalls := 0
-			client := &Client{library: &fakeNative{
+			client := &Client{session: newNativeBackend(&fakeSDK{
 				verifyXMLFunc: func(string, ckalkan.Flag, []byte) (string, error) {
 					nativeCalls++
 					return "Verify - OK", nil
 				},
-			}}
+			})}
 
 			verification, err := client.VerifyXML(context.Background(), VerifyXMLRequest{
 				XML:            Bytes([]byte(test.document)),
@@ -355,9 +355,9 @@ func TestValidateXMLVerificationStructureAcceptsProjectWSSETransformChain(t *tes
 	if err != nil {
 		t.Fatalf("read WS-Security example: %v", err)
 	}
-	// The legacy example uses the non-standard label "UTF8". Normalize only the
-	// declaration so this test exercises its unchanged XML Signature structure.
-	document = bytes.Replace(document, []byte(`encoding="UTF8"`), []byte(`encoding="UTF-8"`), 1)
+	if err := validateXMLStructure(document, "TheBody", false); err != nil {
+		t.Fatalf("project WSSE signing input rejected: %v", err)
+	}
 
 	if err := validateXMLVerificationStructure(document, "TheBody"); err != nil {
 		t.Fatalf("project WS-Security transform chain rejected: %v", err)
@@ -369,12 +369,12 @@ func TestVerifyXMLRejectsXPathTransformBeforeNative(t *testing.T) {
 	document := signedSOAPWithBodyReferenceContent(`<ds:Transforms><ds:Transform Algorithm="http://www.w3.org/TR/1999/REC-xpath-19991116"><ds:XPath>true()</ds:XPath></ds:Transform></ds:Transforms>`)
 	document = strings.Replace(document, "<payload>ok</payload>", "<payload>"+secretPayload+"</payload>", 1)
 
-	client := &Client{library: &fakeNative{
+	client := &Client{session: newNativeBackend(&fakeSDK{
 		verifyXMLFunc: func(string, ckalkan.Flag, []byte) (string, error) {
 			t.Fatal("native VerifyXML called for a SOAP Body Reference containing XPath")
 			return "", nil
 		},
-	}}
+	})}
 
 	_, err := client.VerifyXML(context.Background(), VerifyXMLRequest{
 		XML:            Bytes([]byte(document)),
@@ -409,7 +409,7 @@ func nestedSignedInfoSOAP() string {
 
 func TestVerifyXMLDoesNotCopyInput(t *testing.T) {
 	document := []byte(validSignedSOAP("#TheBody", ""))
-	client := &Client{library: &fakeNative{
+	client := &Client{session: newNativeBackend(&fakeSDK{
 		verifyXMLFunc: func(_ string, _ ckalkan.Flag, input []byte) (string, error) {
 			if !sameByteSliceBacking(input, document) {
 				t.Fatal("VerifyXML copied the caller's XML buffer")
@@ -417,7 +417,7 @@ func TestVerifyXMLDoesNotCopyInput(t *testing.T) {
 
 			return "Verify - OK", nil
 		},
-	}}
+	})}
 
 	if _, err := client.VerifyXML(context.Background(), VerifyXMLRequest{
 		XML:            Bytes(document),
@@ -432,7 +432,7 @@ func TestVerifyXMLPreservesNonUTF8Input(t *testing.T) {
 	document = append(document, 0xcf, 0xf0, 0xe8, 0xe2, 0xe5, 0xf2) // "Привет" in Windows-1251.
 	document = append(document, []byte(`</document>`)...)
 
-	client := &Client{library: &fakeNative{
+	client := &Client{session: newNativeBackend(&fakeSDK{
 		verifyXMLFunc: func(_ string, _ ckalkan.Flag, input []byte) (string, error) {
 			if !sameByteSliceBacking(input, document) {
 				t.Fatal("VerifyXML copied or transcoded the caller's XML buffer")
@@ -440,7 +440,7 @@ func TestVerifyXMLPreservesNonUTF8Input(t *testing.T) {
 
 			return "Verify - OK", nil
 		},
-	}}
+	})}
 
 	if _, err := client.VerifyXML(context.Background(), VerifyXMLRequest{XML: Bytes(document)}); err != nil {
 		t.Fatalf("VerifyXML returned error: %v", err)
@@ -460,7 +460,8 @@ func TestVerifyXMLRejectsNestedSignedInfo(t *testing.T) {
 	}
 
 	unsigned := []byte(`<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"><soap:Header/><soap:Body wsu:Id="TheBody"><payload Id="Other">authentic content</payload></soap:Body></soap:Envelope>`)
-	signed, err := client.SignXML(ctx, SignXMLRequest{
+	// Build the foreign XMLDSig fixture directly. Public SignXML rejects SOAP.
+	signed, err := client.session.SignXML(ctx, SignXMLRequest{
 		XML:                  Bytes(unsigned),
 		SignNodeID:           "Other",
 		Canonicalization:     XMLCanonicalizationInclusive,
@@ -469,16 +470,16 @@ func TestVerifyXMLRejectsNestedSignedInfo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SignXML(#Other) failed: %v", err)
 	}
-	if !bytes.Contains(signed.XML, []byte(`URI="#Other"`)) {
+	if !bytes.Contains(signed, []byte(`URI="#Other"`)) {
 		t.Fatal(`SignXML output does not reference #Other`)
 	}
 
 	decoy := []byte(`<ds:Object xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:SignedInfo><ds:Reference URI="#TheBody"/></ds:SignedInfo></ds:Object>`)
 	signatureEnd := []byte(`</ds:Signature>`)
-	if bytes.Count(signed.XML, signatureEnd) != 1 {
+	if bytes.Count(signed, signatureEnd) != 1 {
 		t.Fatalf("SignXML output does not contain one %s closing tag", signatureEnd)
 	}
-	wrappingDocument := bytes.Replace(signed.XML, signatureEnd, append(decoy, signatureEnd...), 1)
+	wrappingDocument := bytes.Replace(signed, signatureEnd, append(decoy, signatureEnd...), 1)
 
 	_, err = client.VerifyXML(ctx, VerifyXMLRequest{
 		XML:                  Bytes(wrappingDocument),
@@ -488,5 +489,41 @@ func TestVerifyXMLRejectsNestedSignedInfo(t *testing.T) {
 	})
 	if !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "exactly one ds:SignedInfo") {
 		t.Fatalf("root VerifyXML error = %v, want structural SignedInfo rejection", err)
+	}
+}
+
+func TestXMLRootScanPreservesEncodingAndSOAPPolicy(t *testing.T) {
+	for _, tc := range []struct{ label, value, want string }{
+		{"windows-1251", "\xcf\xf0\xe8\xe2\xe5\xf2", "Привет"},
+		{"ISO-8859-1", "caf\xe9", "café"},
+	} {
+		prefix := `<?xml version="1.0" encoding="` + tc.label + `"?>`
+		doc := []byte(prefix + "<" + tc.value + "/>")
+		root, err := xmlDocumentRoot(doc)
+		if err != nil || root.Local != tc.want {
+			t.Fatalf("%s root: %v %v", tc.label, root, err)
+		}
+		soap := []byte(prefix + `<s:Envelope xmlns:s="` + xmlnsSOAP + `" name="` + tc.value + `"/>`)
+		if err := validateXMLVerificationStructure(soap, ""); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("legacy SOAP accepted: %v", err)
+		}
+	}
+}
+
+func TestXMLRootProviderEncodingFallback(t *testing.T) {
+	const prefix = `<?xml version="1.0" encoding="Cp1251"?>`
+	for _, body := range []string{
+		`<s:Envelope xmlns:s="` + xmlnsSOAP + `"/>`,
+		`<s:Envelope xmlns:s="` + xmlnsSOAP12 + `"/>`,
+		`<root title="Привет"/>`,
+		prefix + `<root/>`,
+	} {
+		if err := validateXMLVerificationStructure([]byte(prefix+body), ""); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("accepted %q: %v", body, err)
+		}
+	}
+	doc := []byte(prefix + "<root>\xcf\xf0</root>")
+	if err := validateXMLVerificationStructure(doc, ""); err != nil {
+		t.Fatal(err)
 	}
 }

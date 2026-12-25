@@ -1,27 +1,18 @@
 package kalkan
 
 import (
-	"bytes"
 	"context"
 	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"unicode"
-
-	"github.com/skarm/kalkan/ckalkan"
 )
 
 // KeyStoreType identifies a KalkanCrypt key storage provider.
 type KeyStoreType int
-
-func (t KeyStoreType) native() (ckalkan.Store, error) {
-	switch t {
-	case PKCS12:
-		return ckalkan.StorePKCS12, nil
-	default:
-		return 0, fmt.Errorf("%w: unknown key store type %d", ErrInvalidInput, t)
-	}
-}
 
 const (
 	// PKCS12 loads a file-system PKCS#12 container.
@@ -34,7 +25,7 @@ const (
 type KeyStore struct {
 	// Type selects the storage provider.
 	Type KeyStoreType
-	// Path is the native container path.
+	// Path is the container file path.
 	Path string
 	// Password is the container password.
 	Password string
@@ -45,15 +36,12 @@ type KeyStore struct {
 // TrustedCertificate describes a certificate loaded into KalkanCrypt's trust
 // store. Set either a nonempty Path or nonempty Data. A zero value is invalid.
 type TrustedCertificate struct {
-	// Data contains certificate bytes when Path is empty.
-	// The client borrows the bytes for the initial load.
-	// Keep Data unchanged until the load returns.
-	// After a successful load, the client retains a copy for restoration after LoadKeyStore.
+	// Data contains certificate bytes when Path is empty. Keep the bytes unchanged
+	// until loading returns. After success the session owns the loaded certificate.
 	Data []byte
-	// Path identifies a certificate file that KalkanCrypt loads directly.
-	// Keep the file available and unchanged until the client closes.
-	// The client uses it to restore trust after each successful LoadKeyStore
-	// call.
+	// Path supplies a certificate file. The native backend rereads it after each
+	// successful LoadKeyStore, so it must remain available and unchanged there.
+	// The Java backend retains the loaded certificate independently of keys.
 	Path string
 	// Type selects the CA, intermediate, or user certificate role for Path.
 	// The client validates Type for both sources.
@@ -63,85 +51,8 @@ type TrustedCertificate struct {
 	Format CertificateFormat
 }
 
-type loadedTrustedCertificate struct {
-	data     []byte
-	path     string
-	certType ckalkan.CertType
-	format   ckalkan.CertFormat
-}
-
-func (cert loadedTrustedCertificate) load(native certificates) error {
-	if cert.path != "" {
-		return native.X509LoadCertificateFromFile(cert.path, cert.certType)
-	}
-
-	return native.X509LoadCertificateFromBuffer(cert.data, cert.format)
-}
-
-// rememberTrustedCertificate retains only successfully loaded certificates.
-// The caller must hold the native call gate.
-func (c *Client) rememberTrustedCertificate(cert loadedTrustedCertificate) {
-	for _, previous := range c.trusted {
-		if cert.path == previous.path && cert.certType == previous.certType &&
-			cert.format == previous.format && bytes.Equal(cert.data, previous.data) {
-			return
-		}
-	}
-
-	cert.data = bytes.Clone(cert.data)
-	c.trusted = append(c.trusted, cert)
-}
-
-// restoreTrustedCertificates restores trust after a successful native key-store load.
-// Keep the native call gate locked until restoration returns, even if the
-// context is canceled.
-func (c *Client) restoreTrustedCertificates(native keyStore) error {
-	if len(c.trusted) == 0 {
-		return nil
-	}
-
-	loader, ok := native.(certificates)
-	if !ok {
-		return fmt.Errorf("kalkan: key store loaded but restoring trusted certificates failed: %w", unsupportedLibraryCapability("LoadTrustedCertificate"))
-	}
-
-	for index, cert := range c.trusted {
-		if err := cert.load(loader); err != nil {
-			return fmt.Errorf("kalkan: key store loaded but restoring trusted certificate %d failed: %w", index+1, err)
-		}
-	}
-
-	return nil
-}
-
 // CertificateType identifies a certificate role in KalkanCrypt's store.
 type CertificateType int
-
-func (t CertificateType) native() (ckalkan.CertType, error) {
-	switch t {
-	case CertificateCA:
-		return ckalkan.CertCA, nil
-	case CertificateIntermediate:
-		return ckalkan.CertIntermediate, nil
-	case CertificateUser:
-		return ckalkan.CertUser, nil
-	default:
-		return 0, fmt.Errorf("%w: unknown certificate type %d", ErrInvalidInput, t)
-	}
-}
-
-func (f CertificateFormat) native() (ckalkan.CertFormat, error) {
-	switch f {
-	case CertificateDER:
-		return ckalkan.CertDER, nil
-	case CertificatePEM:
-		return ckalkan.CertPEM, nil
-	case CertificateBase64:
-		return ckalkan.CertB64, nil
-	default:
-		return 0, fmt.Errorf("%w: unknown certificate format %d", ErrInvalidInput, f)
-	}
-}
 
 const (
 	// CertificateCA marks a root CA certificate.
@@ -164,9 +75,9 @@ const (
 	CertificateBase64
 )
 
-// Proxy configures the native HTTP proxy and the Go OCSP HTTP proxy.
-// Its zero value disables proxy use.
-// The client ignores the other fields when Enabled is false.
+// Proxy configures the backend HTTP proxy and the optional Go OCSP HTTP proxy.
+// Its zero value disables proxy use; the remaining fields are ignored when
+// Enabled is false.
 type Proxy struct {
 	// Enabled enables or disables proxy use.
 	Enabled bool
@@ -181,84 +92,88 @@ type Proxy struct {
 }
 
 func (p Proxy) validate() error {
+	_, err := p.httpURL()
+	return err
+}
+
+// Both HTTP transports use the same validated endpoint. Keep the original
+// spelling in Proxy for the native SDK and the client configuration.
+func (p Proxy) httpURL() (*url.URL, error) {
 	if !p.Enabled {
-		return nil
+		return nil, nil
 	}
 
 	address := strings.TrimSpace(p.Address)
 	if address == "" {
-		return fmt.Errorf("%w: proxy address is empty", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: proxy address is empty", ErrInvalidInput)
 	}
 
 	if err := rejectEmbeddedNUL("proxy address", address); err != nil {
-		return err
+		return nil, err
+	}
+
+	if strings.ContainsAny(address, "[]:") {
+		host := address
+		if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+			host = host[1 : len(host)-1]
+		}
+
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Is6() || ip.Zone() != "" {
+			return nil, fmt.Errorf("%w: proxy address must be a host without a port", ErrInvalidInput)
+		}
+
+		address = host
+	} else if strings.ContainsAny(address, "/@?#%\\") {
+		return nil, fmt.Errorf("%w: proxy address", ErrInvalidInput)
 	}
 
 	if strings.ContainsFunc(address, unicode.IsSpace) {
-		return fmt.Errorf("%w: proxy address contains whitespace", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: proxy address contains whitespace", ErrInvalidInput)
 	}
 
 	port := strings.TrimSpace(p.Port)
 	if port == "" {
-		return fmt.Errorf("%w: proxy port is empty", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: proxy port is empty", ErrInvalidInput)
 	}
 
 	if err := rejectEmbeddedNUL("proxy port", port); err != nil {
-		return err
+		return nil, err
 	}
 
 	number, err := strconv.Atoi(port)
 	if err != nil {
-		return fmt.Errorf("%w: proxy port must be a number: %w", ErrInvalidInput, err)
+		return nil, fmt.Errorf("%w: proxy port must be a number: %w", ErrInvalidInput, err)
 	}
 
 	if number < 1 || number > 65535 {
-		return fmt.Errorf("%w: proxy port must be in range 1..65535", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: proxy port must be in range 1..65535", ErrInvalidInput)
 	}
 
 	if err := rejectEmbeddedNUL("proxy user", p.User); err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := rejectEmbeddedNUL("proxy password", p.Password); err != nil {
-		return err
+		return nil, err
 	}
 
-	return nil
-}
-
-func (p Proxy) native() ckalkan.ProxyRequest {
-	flags := ckalkan.ProxyOff
-	if !p.Enabled {
-		return ckalkan.ProxyRequest{Flags: flags}
-	}
-
-	flags = ckalkan.ProxyOn
-
+	endpoint := &url.URL{Scheme: "http", Host: net.JoinHostPort(address, strconv.Itoa(number))}
 	if p.User != "" || p.Password != "" {
-		flags |= ckalkan.ProxyAuth
+		endpoint.User = url.UserPassword(p.User, p.Password)
 	}
 
-	return ckalkan.ProxyRequest{
-		Flags:    flags,
-		Address:  strings.TrimSpace(p.Address),
-		Port:     strings.TrimSpace(p.Port),
-		User:     p.User,
-		Password: p.Password,
-	}
+	return endpoint, nil
 }
 
-// LoadKeyStore loads the key container in store into the native KalkanCrypt
-// session.
-// After a successful native load, it restores this client's trusted
-// certificates before it releases the call gate.
-// If restoration fails, the error reports partial success.
-// The key store already changed, and a later LoadKeyStore call retries
-// restoration from the retained certificates.
-//
-// If callers use different key stores, synchronize each sequence that loads a
-// key store and then signs with it.
-// The client serializes individual calls only.
+// LoadKeyStore loads a key container into the client session.
+// After a successful native load, it restores all trusted certificates loaded
+// through this client before allowing another operation to run. If restoration
+// fails, the error reports partial success: the key store has already changed,
+// and a later LoadKeyStore retries restoration from the retained certificates.
+// The Java backend keeps its trust store intact and does not reread certificates.
+// Callers using different key stores must externally synchronize the entire
+// load-and-sign sequence; the client serializes individual calls only.
 func (c *Client) LoadKeyStore(ctx context.Context, store KeyStore) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -268,14 +183,11 @@ func (c *Client) LoadKeyStore(ctx context.Context, store KeyStore) error {
 		return err
 	}
 
-	storage, err := store.Type.native()
-	if err != nil {
-		return err
+	if store.Type != PKCS12 {
+		return fmt.Errorf("%w: unknown key store type %d", ErrInvalidInput, store.Type)
 	}
 
-	path := store.Path
-
-	path, err = validateNativePathString("key store path", path)
+	path, err := validateNativePathString("key store path", store.Path)
 	if err != nil {
 		return err
 	}
@@ -288,18 +200,14 @@ func (c *Client) LoadKeyStore(ctx context.Context, store KeyStore) error {
 		return err
 	}
 
-	return withLockedLibrary(c, ctx, "LoadKeyStore", func(native keyStore) error {
-		if err := native.LoadKeyStore(storage, store.Password, path, store.Alias); err != nil {
-			return err
-		}
-
-		return c.restoreTrustedCertificates(native)
+	return withBackend(c, ctx, "LoadKeyStore", func(session backend) error {
+		store.Path = path
+		return session.LoadKeyStore(ctx, store)
 	})
 }
 
-// LoadTrustedCertificate loads cert into the native KalkanCrypt trust store.
-// The client retains successful loads until [Client.Close] and restores them
-// after [Client.LoadKeyStore].
+// LoadTrustedCertificate adds a certificate to the session's trust store.
+// Certificates stay trusted until Close, including across LoadKeyStore calls.
 func (c *Client) LoadTrustedCertificate(ctx context.Context, cert TrustedCertificate) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -309,63 +217,57 @@ func (c *Client) LoadTrustedCertificate(ctx context.Context, cert TrustedCertifi
 		return err
 	}
 
-	certType, err := cert.Type.native()
+	input, err := trustedInput(cert, c.configuredMaxInputSize())
 	if err != nil {
 		return err
 	}
 
+	return withBackend(c, ctx, "LoadTrustedCertificate", func(session backend) error {
+		prepared, err := session.PrepareTrust(ctx, input)
+		if err != nil {
+			return err
+		}
+
+		return session.LoadTrustedCertificate(ctx, prepared)
+	})
+}
+
+func trustedInput(cert TrustedCertificate, limit int64) (trustedCertificate, error) {
+	if cert.Type < CertificateCA || cert.Type > CertificateUser {
+		return trustedCertificate{}, fmt.Errorf("%w: unknown certificate type %d", ErrInvalidInput, cert.Type)
+	}
+
 	path := cert.Path
 	if path != "" && len(cert.Data) != 0 {
-		return fmt.Errorf("%w: trusted certificate must set either Path or Data, not both", ErrInvalidInput)
+		return trustedCertificate{}, fmt.Errorf("%w: trusted certificate must set either Path or Data, not both", ErrInvalidInput)
 	}
 
 	if path != "" {
 		validatedPath, err := validateNativePathString("trusted certificate path", path)
 		if err != nil {
-			return err
+			return trustedCertificate{}, err
 		}
 
-		return withLockedLibrary(c, ctx, "LoadTrustedCertificate", func(native certificates) error {
-			loaded := loadedTrustedCertificate{path: validatedPath, certType: certType}
-			if err := loaded.load(native); err != nil {
-				return err
-			}
-
-			c.rememberTrustedCertificate(loaded)
-
-			return nil
-		})
+		return trustedCertificate{path: validatedPath, certType: cert.Type}, nil
 	}
 
 	if len(cert.Data) == 0 {
-		return fmt.Errorf("%w: trusted certificate data is empty", ErrInvalidInput)
+		return trustedCertificate{}, fmt.Errorf("%w: trusted certificate data is empty", ErrInvalidInput)
 	}
 
-	format, err := cert.Format.native()
-	if err != nil {
-		return err
+	if cert.Format < CertificateDER || cert.Format > CertificateBase64 {
+		return trustedCertificate{}, fmt.Errorf("%w: unknown certificate format %d", ErrInvalidInput, cert.Format)
 	}
 
-	if err := validateBytesSize(cert.Data, "trusted certificate data", c.configuredMaxInputSize()); err != nil {
-		return err
+	if err := validateBytesSize(cert.Data, "trusted certificate data", limit); err != nil {
+		return trustedCertificate{}, err
 	}
 
-	return withLockedLibrary(c, ctx, "LoadTrustedCertificate", func(native certificates) error {
-		// The buffer API has no role parameter, so its restoration identity
-		// consists only of the bytes and format.
-		loaded := loadedTrustedCertificate{data: cert.Data, format: format}
-		if err := loaded.load(native); err != nil {
-			return err
-		}
-
-		c.rememberTrustedCertificate(loaded)
-
-		return nil
-	})
+	// Buffer inputs have no explicit role.
+	return trustedCertificate{data: cert.Data, format: cert.Format}, nil
 }
 
-// SetProxy applies proxy to the native HTTP client and optional Go OCSP HTTP
-// client.
+// SetProxy configures the backend and optional Go OCSP HTTP proxy for the open session.
 func (c *Client) SetProxy(ctx context.Context, proxy Proxy) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -379,8 +281,8 @@ func (c *Client) SetProxy(ctx context.Context, proxy Proxy) error {
 		return err
 	}
 
-	return withLockedLibrary(c, ctx, "SetProxy", func(native network) error {
-		if err := native.SetProxy(proxy.native()); err != nil {
+	return withBackend(c, ctx, "SetProxy", func(ops backend) error {
+		if err := ops.SetProxy(ctx, proxy); err != nil {
 			return err
 		}
 

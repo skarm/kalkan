@@ -429,6 +429,11 @@ func TestSDKOpenFailureWaitsForCleanupObservation(t *testing.T) {
 			}, collector)
 	}()
 	select {
+	case result := <-done:
+		if errors.Is(result.message.Error, kalkan.ErrUnavailable) {
+			t.Skip("native loader unavailable in this build")
+		}
+		t.Fatalf("Open returned before cleanup Close: %v", result.message.Error)
 	case <-closing:
 	case <-time.After(5 * time.Second):
 		t.Fatal("failed Open did not reach cleanup Close")

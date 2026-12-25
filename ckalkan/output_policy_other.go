@@ -2,7 +2,7 @@
 
 package ckalkan
 
-func platformCMSLastError(_ cmsContext) ErrorCode {
+func platformCMSLastError(_ clientContext) ErrorCode {
 	return ErrorOK
 }
 

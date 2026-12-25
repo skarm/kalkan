@@ -1,17 +1,26 @@
 // Package soap describes the envelope shared by the root and isolated clients.
 package soap
 
-import "math"
+import (
+	"encoding/xml"
+	"math"
+)
 
 const (
-	EnvelopeNamespace = "http://schemas.xmlsoap.org/soap/envelope/"
-	WSUNamespace      = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"
+	EnvelopeNamespace12 = "http://www.w3.org/2003/05/soap-envelope"
+	EnvelopeNamespace   = "http://schemas.xmlsoap.org/soap/envelope/"
+	WSUNamespace        = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"
 
 	Prefix = `<soap:Envelope xmlns:soap="` + EnvelopeNamespace +
 		`" xmlns:wsu="` + WSUNamespace + `"><soap:Body wsu:Id="`
 	AfterID = `">`
 	Suffix  = `</soap:Body></soap:Envelope>`
 )
+
+// IsEnvelope recognizes both SOAP profiles supported by the client.
+func IsEnvelope(name xml.Name) bool {
+	return name.Local == "Envelope" && (name.Space == EnvelopeNamespace || name.Space == EnvelopeNamespace12)
+}
 
 // Size returns the wrapped byte length and the effective input limit.
 // The native length is a C int. The trailing NUL needs one additional

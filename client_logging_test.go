@@ -14,7 +14,7 @@ import (
 	"github.com/skarm/kalkan/ckalkan"
 )
 
-func TestWithLockedLibraryLoggingDoesNotHoldNativeGate(t *testing.T) {
+func TestWithOperationsLoggingDoesNotHoldNativeGate(t *testing.T) {
 	handlerEntered := make(chan struct{})
 	releaseHandler := make(chan struct{})
 	secondNativeCall := make(chan struct{})
@@ -37,7 +37,7 @@ func TestWithLockedLibraryLoggingDoesNotHoldNativeGate(t *testing.T) {
 
 	var nativeCalls atomic.Int32
 	client := &Client{
-		library: &fakeNative{
+		session: newNativeBackend(&fakeSDK{
 			initFunc: func() error {
 				if nativeCalls.Add(1) == 2 {
 					close(secondNativeCall)
@@ -45,13 +45,13 @@ func TestWithLockedLibraryLoggingDoesNotHoldNativeGate(t *testing.T) {
 
 				return nil
 			},
-		},
+		}),
 		logger: slog.New(handler),
 	}
 
 	call := func() error {
-		return withLockedLibrary(client, context.Background(), "Init", func(native initializer) error {
-			return native.Init()
+		return withBackend(client, context.Background(), "Init", func(native backend) error {
+			return native.Init(context.Background())
 		})
 	}
 
@@ -72,7 +72,7 @@ func TestWithLockedLibraryLoggingDoesNotHoldNativeGate(t *testing.T) {
 	}
 }
 
-func TestWithLockedLibraryResultLoggingDoesNotHoldNativeGate(t *testing.T) {
+func TestWithOperationsResultLoggingDoesNotHoldNativeGate(t *testing.T) {
 	handlerEntered := make(chan struct{})
 	releaseHandler := make(chan struct{})
 	secondNativeCall := make(chan struct{})
@@ -95,7 +95,7 @@ func TestWithLockedLibraryResultLoggingDoesNotHoldNativeGate(t *testing.T) {
 
 	var nativeCalls atomic.Int32
 	client := &Client{
-		library: &fakeNative{
+		session: newNativeBackend(&fakeSDK{
 			hashDataFunc: func(ckalkan.HashAlgorithm, ckalkan.Flag, []byte) ([]byte, error) {
 				call := nativeCalls.Add(1)
 				if call == 2 {
@@ -104,13 +104,13 @@ func TestWithLockedLibraryResultLoggingDoesNotHoldNativeGate(t *testing.T) {
 
 				return []byte{byte(call)}, nil
 			},
-		},
+		}),
 		logger: slog.New(handler),
 	}
 
 	call := func() ([]byte, error) {
-		return withLockedLibraryResult(client, context.Background(), "Hash", func(native hashing) ([]byte, error) {
-			return native.HashData(ckalkan.SHA256, 0, []byte("payload"))
+		return withBackendResult(client, context.Background(), "Hash", func(native backend) ([]byte, error) {
+			return native.Hash(context.Background(), HashRequest{Data: Bytes([]byte("payload"))})
 		})
 	}
 
@@ -149,11 +149,11 @@ func TestWithLockedLibraryResultLoggingDoesNotHoldNativeGate(t *testing.T) {
 func TestReentrantLoggerCanCallClientMethod(t *testing.T) {
 	var nativeCalls atomic.Int32
 	client := &Client{
-		library: &fakeNative{
+		session: newNativeBackend(&fakeSDK{
 			hashDataFunc: func(ckalkan.HashAlgorithm, ckalkan.Flag, []byte) ([]byte, error) {
 				return []byte{byte(nativeCalls.Add(1))}, nil
 			},
-		},
+		}),
 	}
 
 	reentrantDone := make(chan error, 1)
@@ -230,7 +230,7 @@ func TestNativeCallErrorIsLoggedAfterGateRelease(t *testing.T) {
 
 	var nativeCalls atomic.Int32
 	client := &Client{
-		library: &fakeNative{
+		session: newNativeBackend(&fakeSDK{
 			hashDataFunc: func(ckalkan.HashAlgorithm, ckalkan.Flag, []byte) ([]byte, error) {
 				if nativeCalls.Add(1) == 1 {
 					return nil, nativeErr
@@ -240,7 +240,7 @@ func TestNativeCallErrorIsLoggedAfterGateRelease(t *testing.T) {
 
 				return []byte("digest"), nil
 			},
-		},
+		}),
 		logger: slog.New(handler),
 	}
 
@@ -251,7 +251,7 @@ func TestNativeCallErrorIsLoggedAfterGateRelease(t *testing.T) {
 	}()
 
 	logged := awaitTestEvent(t, handlerEntered, "native error log")
-	if logged.level != slog.LevelError || logged.message != "kalkan native call failed" || logged.operation != "Hash" {
+	if logged.level != slog.LevelError || logged.message != "kalkan operation failed" || logged.operation != "Hash" {
 		t.Fatalf("logged native call = %+v", logged)
 	}
 	if logged.errorClass != "operation_failure" {
@@ -278,7 +278,7 @@ func TestNativeCallbackPanicReleasesGate(t *testing.T) {
 	panicValue := errors.New("fake native panic")
 	var nativeCalls atomic.Int32
 	client := &Client{
-		library: &fakeNative{
+		session: newNativeBackend(&fakeSDK{
 			initFunc: func() error {
 				if nativeCalls.Add(1) == 1 {
 					panic(panicValue)
@@ -286,15 +286,15 @@ func TestNativeCallbackPanicReleasesGate(t *testing.T) {
 
 				return nil
 			},
-		},
+		}),
 	}
 
 	var recovered any
 	func() {
 		defer func() { recovered = recover() }()
 
-		_ = withLockedLibrary(client, context.Background(), "Init", func(native initializer) error {
-			return native.Init()
+		_ = withBackend(client, context.Background(), "Init", func(native backend) error {
+			return native.Init(context.Background())
 		})
 	}()
 	recoveredErr, ok := recovered.(error)
@@ -304,8 +304,8 @@ func TestNativeCallbackPanicReleasesGate(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if err := withLockedLibrary(client, ctx, "Init", func(native initializer) error {
-		return native.Init()
+	if err := withBackend(client, ctx, "Init", func(native backend) error {
+		return native.Init(context.Background())
 	}); err != nil {
 		t.Fatalf("helper call after panic returned error: %v", err)
 	}
@@ -345,7 +345,7 @@ func TestCloseContextCompletesBeforeSlowLogger(t *testing.T) {
 		},
 	}
 	client := &Client{
-		library: &fakeNative{},
+		session: newNativeBackend(&fakeSDK{}),
 		logger:  slog.New(handler),
 	}
 
@@ -365,11 +365,11 @@ func TestCloseContextCompletesBeforeSlowLogger(t *testing.T) {
 	}
 
 	client.mu.Lock()
-	library := client.library
+	session := client.session
 	closing := client.closing
 	client.mu.Unlock()
-	if library != nil || closing == nil {
-		t.Fatalf("client lifecycle after CloseContext = library %v, closing %v; want fully closed", library, closing)
+	if session != nil || closing == nil {
+		t.Fatalf("client lifecycle after CloseContext = library %v, closing %v; want fully closed", session, closing)
 	}
 	select {
 	case <-closing.done:
@@ -435,6 +435,7 @@ func TestSignerCertificateLoggingClassifiesEndOfList(t *testing.T) {
 		} {
 			t.Run(operation+"/"+tc.name, func(t *testing.T) {
 				var levels []slog.Level
+				var events []OperationObservation
 				fetch := func(id int) ([]byte, error) {
 					firstID := 1
 					if id == firstID && !tc.firstMissing {
@@ -443,10 +444,11 @@ func TestSignerCertificateLoggingClassifiesEndOfList(t *testing.T) {
 					return nil, &ckalkan.KalkanError{Code: tc.code}
 				}
 				client := &Client{
-					library: &fakeNative{
+					config: runtimeConfig{observer: func(_ context.Context, e OperationObservation) { events = append(events, e) }},
+					session: newNativeBackend(&fakeSDK{
 						getCertFromCMSFunc: func(_ []byte, id int, _ ckalkan.Flag) ([]byte, error) { return fetch(id) },
 						getCertFromXMLFunc: func(_ []byte, id int) ([]byte, error) { return fetch(id) },
-					},
+					}),
 					logger: slog.New(&callbackSlogHandler{handle: func(_ context.Context, record slog.Record) error {
 						levels = append(levels, record.Level)
 						return nil
@@ -469,6 +471,13 @@ func TestSignerCertificateLoggingClassifiesEndOfList(t *testing.T) {
 				if tc.firstMissing {
 					wantCount = 1
 				}
+				if len(events) != wantCount {
+					t.Fatalf("observations = %+v, want %d", events, wantCount)
+				}
+				last := events[len(events)-1]
+				if last.NativeCode != tc.code || last.Expected != (tc.wantLevel == slog.LevelDebug) {
+					t.Fatalf("last observation = %+v", last)
+				}
 				if len(levels) != wantCount || levels[len(levels)-1] != tc.wantLevel {
 					t.Fatalf("levels = %v, want %d records ending in %v", levels, wantCount, tc.wantLevel)
 				}
@@ -481,10 +490,12 @@ func TestCertificatePropertyLoggingClassifiesOptionalAbsence(t *testing.T) {
 	for _, item := range certificateInfoProperties {
 		t.Run(fmt.Sprint(item.prop), func(t *testing.T) {
 			var level slog.Level
+			var events []OperationObservation
 			client := &Client{
-				library: &fakeNative{certificateGetInfoFunc: func(_ []byte, _ ckalkan.CertProp) ([]byte, error) {
+				config: runtimeConfig{observer: func(_ context.Context, e OperationObservation) { events = append(events, e) }},
+				session: newNativeBackend(&fakeSDK{certificateGetInfoFunc: func(_ []byte, _ ckalkan.CertProp) ([]byte, error) {
 					return nil, &ckalkan.KalkanError{Code: ckalkan.ErrorGetCertProp}
-				}},
+				}}),
 				logger: slog.New(&callbackSlogHandler{handle: func(_ context.Context, record slog.Record) error {
 					level = record.Level
 					return nil
@@ -499,6 +510,13 @@ func TestCertificatePropertyLoggingClassifiesOptionalAbsence(t *testing.T) {
 				}
 			} else {
 				requireKalkanErrorCode(t, err, ckalkan.ErrorGetCertProp)
+			}
+			if len(events) != 1 {
+				t.Fatalf("observations = %+v, want one", events)
+			}
+			event := events[0]
+			if event.NativeCode != ckalkan.ErrorGetCertProp || event.Expected != item.optional || (event.ErrorClass == "expected_status") != item.optional {
+				t.Fatalf("property observation = %+v, optional = %t", event, item.optional)
 			}
 			if level != want {
 				t.Fatalf("level = %v, want %v", level, want)

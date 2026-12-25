@@ -16,15 +16,14 @@ func (c *Client) SignXML(req SignXMLRequest) ([]byte, error) {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[xmlContext](c, "SignXML")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return nil, err
 	}
 
 	initial := c.config.signedXMLOutputInitialCapacity(req.OutputCapacity, req.XML)
 
 	out, err := c.callBufferWithCapacityLocked("SignXML", initial, func(capacity int) (kalkancrypt.BufferResult, error) {
-		return ctx.SignXML(kalkancrypt.SignXMLCall{
+		return c.ctx.SignXML(kalkancrypt.SignXMLCall{
 			Alias:           req.Alias,
 			Flags:           nativeFlags,
 			XML:             req.XML,
@@ -52,13 +51,12 @@ func (c *Client) VerifyXML(alias string, flags Flag, xml []byte) (string, error)
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[xmlContext](c, "VerifyXML")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return "", err
 	}
 
 	out, err := c.callBufferWithCapacityLocked("VerifyXML", c.config.outputInitialCapacity(initialInfoOutputBuffer), func(capacity int) (kalkancrypt.BufferResult, error) {
-		return ctx.VerifyXML(kalkancrypt.VerifyXMLCall{
+		return c.ctx.VerifyXML(kalkancrypt.VerifyXMLCall{
 			Alias:    alias,
 			Flags:    nativeFlags,
 			XML:      xml,
@@ -86,13 +84,12 @@ func (c *Client) GetCertFromXML(xml []byte, signID int) ([]byte, error) {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[xmlContext](c, "GetCertFromXML")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return nil, err
 	}
 
 	return c.callBufferWithCapacityLocked("GetCertFromXML", c.config.outputInitialCapacity(initialCertOutputBuffer), func(capacity int) (kalkancrypt.BufferResult, error) {
-		return ctx.GetCertFromXML(xml, signID, capacity)
+		return c.ctx.GetCertFromXML(xml, signID, capacity)
 	})
 }
 
@@ -102,13 +99,12 @@ func (c *Client) GetSigAlgFromXML(xml []byte) (string, error) {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[xmlContext](c, "GetSigAlgFromXML")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return "", err
 	}
 
 	out, err := c.callBufferWithCapacityLocked("GetSigAlgFromXML", c.config.outputInitialCapacity(initialInfoOutputBuffer), func(capacity int) (kalkancrypt.BufferResult, error) {
-		return ctx.GetSigAlgFromXML(xml, capacity)
+		return c.ctx.GetSigAlgFromXML(xml, capacity)
 	})
 	if err != nil {
 		return "", err

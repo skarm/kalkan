@@ -28,6 +28,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"unsafe"
 )
 
@@ -43,6 +44,11 @@ type linuxDriver struct {
 func openDriver(path string) (driver, error) {
 	cLibrary := C.CString(path)
 	defer C.free(unsafe.Pointer(cLibrary))
+
+	// dlerror reports per-thread state. Keep dlopen and both dlsym
+	// lookups on their calling thread until their diagnostics are copied.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	C.dlerror()
 	handle := C.dlopen(cLibrary, C.RTLD_LAZY|C.RTLD_LOCAL)
@@ -85,6 +91,10 @@ func (h *linuxDriver) Close() error {
 	h.handle = nil
 	h.funcs = nil
 	h.clearError = nil
+
+	// dlclose and dlerror must run on the same thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	C.dlerror()
 	if rc := C.dlclose(handle); rc != 0 {

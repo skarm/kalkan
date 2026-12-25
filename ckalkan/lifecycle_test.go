@@ -82,6 +82,29 @@ func TestXMLFinalizeClearsErrorAndCallsNativeXMLFinalize(t *testing.T) {
 	}
 }
 
+func TestCloseFinalizesOnceInOrder(t *testing.T) {
+	var calls []string
+	cli := &Client{ctx: &fakeNativeContext{
+		xmlFinalizeFunc: func() { calls = append(calls, "XMLFinalize") },
+		finalizeFunc:    func() { calls = append(calls, "Finalize") },
+		closeFunc: func() error {
+			calls = append(calls, "Close")
+			return nil
+		},
+	}}
+	for range 2 {
+		if err := cli.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(calls, ","); got != "XMLFinalize,Finalize,Close" {
+		t.Fatalf("cleanup order = %q", got)
+	}
+	if err := cli.Init(); !errors.Is(err, ErrClosed) && !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Init after Close = %v", err)
+	}
+}
+
 func TestClosePoisonsProcessOnNativeCloseError(t *testing.T) {
 	closeErr := errors.New("dlclose failed")
 
@@ -114,6 +137,10 @@ func TestClosePoisonsProcessOnNativeCloseError(t *testing.T) {
 		t.Fatalf("Close error = %v, want wrapped close error", err)
 	}
 
+	if err := cli.Close(); err != nil {
+		t.Fatalf("second Close after failure = %v", err)
+	}
+
 	process.mu.Lock()
 	active := process.active
 	poisoned := process.poisoned
@@ -137,7 +164,10 @@ func TestClosedClientMethodsReturnErrClosed(t *testing.T) {
 		t.Skip("ErrClosed is observable only when the native loader is available")
 	}
 
-	cli := &Client{closed: true}
+	cli := &Client{ctx: &fakeNativeContext{}}
+	if err := cli.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := cli.Init(); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Init on closed client = %v, want ErrClosed", err)

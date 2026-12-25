@@ -10,14 +10,11 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
-	"os"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/skarm/kalkan/ckalkan"
 	"github.com/skarm/kalkan/internal/certsig"
+	"github.com/skarm/kalkan/internal/fileinput"
 )
 
 // OCSPRevokedError reports an authenticated revoked status.
@@ -39,7 +36,17 @@ func (e *OCSPRevokedError) Unwrap() error {
 	return &ckalkan.KalkanError{Code: ckalkan.ErrorCertStatusRevoked}
 }
 
-func (c *Client) validateCertificateOCSP(ctx context.Context, req ValidateCertificateRequest, input []byte, endpoint string, flags ckalkan.Flag) (*CertificateValidation, error) {
+// ocspTrustProvider supplies issuer candidates under the client's call gate.
+type ocspTrustProvider interface {
+	trustSnapshot() []trustedCertificate
+}
+
+func (c *Client) validateCertificateOCSP(ctx context.Context, req ValidateCertificateRequest, input []byte, endpoint string) (*CertificateValidation, error) {
+	endpoint, err := nativeOCSPEndpoint(endpoint, c.config.endpointPolicy)
+	if err != nil {
+		return nil, err
+	}
+
 	certificate, err := parseOCSPCertificate(input)
 	if err != nil {
 		return nil, fmt.Errorf("%w: parse OCSP certificate: %w", ErrInvalidInput, err)
@@ -53,6 +60,13 @@ func (c *Client) validateCertificateOCSP(ctx context.Context, req ValidateCertif
 			return nil, fmt.Errorf("kalkan: OCSP issuer: %w", err)
 		}
 
+		// Custom OCSP follows the native client's expanded input policy.
+		if req.Issuer.encoding != EncodingRaw && req.Issuer.encoding != EncodingAuto {
+			if err := validateCertificatePEMInputSize(len(issuerInput), c.configuredMaxInputSize()); err != nil {
+				return nil, fmt.Errorf("kalkan: OCSP issuer: %w", err)
+			}
+		}
+
 		issuer, err = parseOCSPCertificate(issuerInput)
 		if err != nil {
 			return nil, fmt.Errorf("%w: parse OCSP issuer: %w", ErrInvalidInput, err)
@@ -63,25 +77,22 @@ func (c *Client) validateCertificateOCSP(ctx context.Context, req ValidateCertif
 		}
 	}
 
-	var (
-		trusted       []loadedTrustedCertificate
-		checkTimeUnix int64
-	)
-	if !req.CheckTime.IsZero() {
-		checkTimeUnix = req.CheckTime.Unix()
-	}
+	var trusted []trustedCertificate
 
-	// Retain native chain and certificate-time validation.
-	// Do not invoke the vendor's OCSP transport.
-	// Copy trust state under the native call gate.
-	result, err := withLockedLibraryResult(c, ctx, "ValidateCertificate", func(native certificates) (ckalkan.ValidateCertificateResult, error) {
-		if issuer == nil {
-			trusted = slices.Clone(c.trusted)
+	// Validate the chain without invoking the vendor's OCSP transport.
+	result, err := withBackendResult(c, ctx, "ValidateCertificate", func(session backend) (*CertificateValidation, error) {
+		validator, ok := session.(ocspTrustProvider)
+		if !ok {
+			return nil, unsupportedOperation("Go OCSP")
 		}
 
-		return native.X509ValidateCertificate(ckalkan.ValidateCertificateRequest{
-			Certificate: input, ValidationType: ckalkan.UseNothing,
-			CheckTimeUnix: checkTimeUnix, Flags: flags,
+		if issuer == nil {
+			trusted = validator.trustSnapshot()
+		}
+
+		return session.ValidateCertificate(ctx, validationInput{
+			certificate: input, explicitDER: req.Certificate.encoding != EncodingRaw && req.Certificate.encoding != EncodingAuto, maxSize: c.configuredMaxInputSize(), mode: CertificateValidationNone,
+			checkTime: req.CheckTime, check: req.CertificateTimeCheck,
 		})
 	})
 	if err != nil {
@@ -93,9 +104,9 @@ func (c *Client) validateCertificateOCSP(ctx context.Context, req ValidateCertif
 	}
 
 	if issuer == nil {
-		issuer = findOCSPIssuer(certificate, trusted)
-		if issuer == nil {
-			return nil, fmt.Errorf("%w: OCSP issuer not found in loaded certificates; supply Issuer", ErrInvalidInput)
+		issuer, err = findOCSPIssuer(ctx, certificate, trusted, c.configuredMaxInputSize())
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -144,55 +155,38 @@ func checkOCSPIssuer(certificate, issuer *x509.Certificate) error {
 	return certsig.CheckCertificateSignature(certificate, issuer)
 }
 
-func findOCSPIssuer(certificate *x509.Certificate, trusted []loadedTrustedCertificate) *x509.Certificate {
+func findOCSPIssuer(ctx context.Context, certificate *x509.Certificate, trusted []trustedCertificate, limit int64) (*x509.Certificate, error) {
+	if limit <= 0 || limit > kalkanOCSPMaxResponseBytes {
+		limit = kalkanOCSPMaxResponseBytes
+	}
+
 	for _, candidate := range trusted {
-		data, err := ocspTrustedCertificateBytes(candidate)
-		if err != nil {
-			continue
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		data := candidate.data
+		if candidate.path != "" {
+			// Bound issuer files independently of the native trust store.
+			var err error
+
+			data, err = fileinput.File(ctx, nil, candidate.path, limit, true)
+			if err != nil {
+				continue
+			}
 		}
 
 		issuer, err := parseOCSPCertificate(data)
 		if err == nil && checkOCSPIssuer(certificate, issuer) == nil {
-			return issuer
+			return issuer, nil
 		}
 	}
 
-	return nil
-}
-
-func ocspTrustedCertificateBytes(certificate loadedTrustedCertificate) ([]byte, error) {
-	if certificate.path == "" {
-		return certificate.data, nil
-	}
-
-	// A trust file is normally a few kilobytes.
-	// Bound file reads during issuer lookup outside the native trust store.
-	// Reject special files.
-	info, err := os.Stat(certificate.path)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	if !info.Mode().IsRegular() || info.Size() > kalkanOCSPMaxResponseBytes {
-		return nil, fmt.Errorf("OCSP issuer must be a regular certificate file of at most %d bytes", kalkanOCSPMaxResponseBytes)
-	}
-
-	file, err := os.Open(certificate.path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = file.Close() }()
-
-	data, err := io.ReadAll(io.LimitReader(file, kalkanOCSPMaxResponseBytes+1))
-	if err != nil {
-		return nil, err
-	}
-
-	if len(data) > kalkanOCSPMaxResponseBytes {
-		return nil, fmt.Errorf("OCSP issuer file exceeds %d bytes", kalkanOCSPMaxResponseBytes)
-	}
-
-	return data, nil
+	return nil, fmt.Errorf("%w: OCSP issuer not found in loaded certificates; supply Issuer", ErrInvalidInput)
 }
 
 func parseOCSPCertificate(data []byte) (*x509.Certificate, error) {
@@ -238,15 +232,12 @@ func (c *Client) fetchOCSP(ctx context.Context, endpoint string, body []byte) ([
 	proxy := c.config.proxy
 	c.mu.Unlock()
 
-	if proxy.Enabled {
-		// Proxy validation permits a leading plus, but URL ports contain digits only.
-		port := strings.TrimPrefix(strings.TrimSpace(proxy.Port), "+")
-		address := &url.URL{Scheme: "http", Host: net.JoinHostPort(strings.Trim(strings.TrimSpace(proxy.Address), "[]"), port)}
+	address, err := proxy.httpURL()
+	if err != nil {
+		return nil, err
+	}
 
-		if proxy.User != "" || proxy.Password != "" {
-			address.User = url.UserPassword(proxy.User, proxy.Password)
-		}
-
+	if address != nil {
 		transport.Proxy = http.ProxyURL(address)
 	}
 

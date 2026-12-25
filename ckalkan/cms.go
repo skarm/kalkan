@@ -27,13 +27,12 @@ func (c *Client) GetCertFromCMS(cms []byte, signID int, flags Flag) ([]byte, err
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[cmsContext](c, "GetCertFromCMS")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return nil, err
 	}
 
 	return c.callBufferWithCapacityLocked("GetCertFromCMS", c.config.outputInitialCapacity(initialCertOutputBuffer), func(capacity int) (kalkancrypt.BufferResult, error) {
-		return ctx.GetCertFromCMS(kalkancrypt.GetCertFromCMSCall{
+		return c.ctx.GetCertFromCMS(kalkancrypt.GetCertFromCMSCall{
 			CMS:      cms,
 			SignID:   signID,
 			Flags:    nativeFlags,
@@ -63,14 +62,13 @@ func (c *Client) GetTimeFromSig(data []byte, flags Flag, sigID int) (time.Time, 
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[cmsContext](c, "GetTimeFromSig")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return time.Time{}, err
 	}
 
 	c.clearErrorLocked()
 
-	code, unix := ctx.GetTimeFromSig(data, nativeFlags, sigID)
+	code, unix := c.ctx.GetTimeFromSig(data, nativeFlags, sigID)
 	if err := c.wrapCodeLocked(ErrorCode(code)); err != nil {
 		return time.Time{}, err
 	}

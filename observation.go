@@ -9,16 +9,16 @@ import (
 	"github.com/skarm/kalkan/ckalkan"
 )
 
-// OperationObservation describes one native-call attempt, including setup calls
+// OperationObservation describes one backend-call attempt, including setup calls
 // during Open and the final Close. Input validation before the call helper does
 // not produce an observation. Fields contain no request or response payloads,
 // paths, URLs, or raw error text.
 type OperationObservation struct {
-	// Operation names the native-call attempt, such as Hash or SignXML.
+	// Operation names the attempted operation, such as Hash or SignXML.
 	Operation string
 	// QueueWait measures the wait to enter the client call gate.
 	QueueWait time.Duration
-	// NativeDuration measures the low-level callback, including its checks and lock waits.
+	// NativeDuration measures the backend callback, including its checks and lock waits.
 	// It is zero if the helper does not enter the callback.
 	NativeDuration time.Duration
 	// TotalDuration measures the call helper through gate release, excluding
@@ -35,10 +35,10 @@ type OperationObservation struct {
 	Expected bool
 }
 
-// Observer receives native call durations and outcome metadata without payloads.
+// Observer receives operation durations and outcome metadata without payloads.
 // The client invokes callbacks synchronously after it releases the gate.
 // Callbacks can run concurrently and can call Client methods.
-// A slow callback delays its caller without the native gate lock.
+// A slow callback delays its caller without the client call gate lock.
 //
 // The Close callback runs in the shutdown goroutine after the saved close
 // result is ready.
@@ -47,28 +47,73 @@ type OperationObservation struct {
 // Do not panic in callbacks.
 type Observer func(context.Context, OperationObservation)
 
-func reportOperation(c *Client, ctx context.Context, operation string, start time.Time, queueWait, nativeDuration time.Duration, err error, expectedCodes ...ckalkan.ErrorCode) {
+// Native certificate operations issue multiple SDK calls under one gate.
+// Collect each outcome and invoke observers only after releasing the gate.
+type callBatch struct {
+	operation string
+	entries   []OperationObservation
+	lastErr   error
+}
+
+func (batch *callBatch) read(expected ckalkan.ErrorCode, fn func() ([]byte, error)) ([]byte, error) {
+	if batch == nil {
+		return fn()
+	}
+
+	start := time.Now()
+	data, err := fn()
+	elapsed := time.Since(start)
+	batch.lastErr = err
+	batch.entries = append(batch.entries, operationOutcome(batch.operation, elapsed, 0, elapsed, err, expected))
+
+	return data, err
+}
+
+// publish runs after the call gate is released. A nil batch reports one outcome.
+func (batch *callBatch) publish(c *Client, ctx context.Context, operation string, start time.Time, queueWait, nativeDuration time.Duration, err error) {
+	if batch == nil || len(batch.entries) == 0 {
+		reportOperation(c, ctx, operation, start, queueWait, nativeDuration, err)
+		return
+	}
+
+	batch.entries[0].QueueWait = queueWait
+	batch.entries[0].TotalDuration += queueWait
+
+	// A successful SDK read can still fail during parsing or between calls.
+	if err != nil && !errors.Is(err, batch.lastErr) {
+		batch.entries = append(batch.entries, operationOutcome(operation, time.Since(start), queueWait, nativeDuration, err, 0))
+	}
+
+	for _, entry := range batch.entries {
+		publishObservation(c, ctx, entry)
+	}
+}
+
+func reportOperation(c *Client, ctx context.Context, operation string, start time.Time, queueWait, nativeDuration time.Duration, err error) {
+	publishObservation(c, ctx, operationOutcome(operation, time.Since(start), queueWait, nativeDuration, err, 0))
+}
+
+func operationOutcome(operation string, total, queueWait, nativeDuration time.Duration, err error, expected ckalkan.ErrorCode) OperationObservation {
 	observation := OperationObservation{
 		Operation:      operation,
 		QueueWait:      queueWait,
 		NativeDuration: nativeDuration,
-		TotalDuration:  time.Since(start),
+		TotalDuration:  total,
 	}
 	observation.NativeCode, _ = ckalkan.ErrorCodeOf(err)
 
-	for _, code := range expectedCodes {
-		if code != 0 && observation.NativeCode == code {
-			observation.Expected = true
-			break
-		}
-	}
-
+	observation.Expected = expected != 0 && observation.NativeCode == expected
 	observation.ErrorClass = operationErrorClass(err, observation.NativeCode, observation.Expected)
+
+	return observation
+}
+
+func publishObservation(c *Client, ctx context.Context, observation OperationObservation) {
 	if c.config.observer != nil {
 		c.config.observer(ctx, observation)
 	}
 
-	logNativeCall(c, ctx, observation)
+	logOperation(c, ctx, observation)
 }
 
 func operationErrorClass(err error, code ckalkan.ErrorCode, expected bool) string {
@@ -98,17 +143,17 @@ func operationErrorClass(err error, code ckalkan.ErrorCode, expected bool) strin
 	}
 }
 
-func logNativeCall(c *Client, ctx context.Context, observation OperationObservation) {
+func logOperation(c *Client, ctx context.Context, observation OperationObservation) {
 	if c.logger == nil {
 		return
 	}
 
 	level := slog.LevelDebug
-	message := "kalkan native call completed"
+	message := "kalkan operation completed"
 
 	if observation.ErrorClass != "none" && !observation.Expected {
 		level = slog.LevelError
-		message = "kalkan native call failed"
+		message = "kalkan operation failed"
 	}
 
 	if !c.logger.Enabled(ctx, level) {

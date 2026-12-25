@@ -9,8 +9,7 @@ func (c *Client) GetTokens(storage Store) (ListResult, error) {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[tokenStoreContext](c, "GetTokens")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return ListResult{}, err
 	}
 
@@ -20,7 +19,7 @@ func (c *Client) GetTokens(storage Store) (ListResult, error) {
 	}
 
 	return c.callListLocked("GetTokens", func(bufferSize int) (kalkancrypt.ListResult, error) {
-		return ctx.GetTokens(nativeStorage, bufferSize)
+		return c.ctx.GetTokens(nativeStorage, bufferSize)
 	})
 }
 
@@ -31,13 +30,12 @@ func (c *Client) GetCertificatesList() (ListResult, error) {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[tokenStoreContext](c, "GetCertificatesList")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return ListResult{}, err
 	}
 
 	return c.callListLocked("GetCertificatesList", func(bufferSize int) (kalkancrypt.ListResult, error) {
-		return ctx.GetCertificatesList(bufferSize)
+		return c.ctx.GetCertificatesList(bufferSize)
 	})
 }
 
@@ -52,12 +50,11 @@ func (c *Client) LoadKeyStore(storage Store, password, container, alias string) 
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[tokenStoreContext](c, "LoadKeyStore")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return err
 	}
 
 	c.clearErrorLocked()
 
-	return c.wrapCodeLocked(ErrorCode(ctx.LoadKeyStore(nativeStorage, password, container, alias)))
+	return c.wrapCodeLocked(ErrorCode(c.ctx.LoadKeyStore(nativeStorage, password, container, alias)))
 }

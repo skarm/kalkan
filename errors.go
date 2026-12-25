@@ -3,7 +3,7 @@ package kalkan
 import "errors"
 
 var (
-	// ErrInvalidInput identifies invalid caller input or invalid data from the native library.
+	// ErrInvalidInput identifies invalid caller input or invalid data from a backend.
 	// Validation and parse errors wrap this error.
 	ErrInvalidInput = errors.New("kalkan: invalid input")
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -13,7 +14,7 @@ import (
 )
 
 func TestLoadKeyStoreValidatesTypeAndPath(t *testing.T) {
-	client := &Client{library: &fakeNative{}}
+	client := &Client{session: newNativeBackend(&fakeSDK{})}
 
 	err := client.LoadKeyStore(context.Background(), KeyStore{
 		Type: KeyStoreType(99),
@@ -34,7 +35,7 @@ func TestLoadKeyStoreValidatesTypeAndPath(t *testing.T) {
 func TestLoadKeyStorePreservesPath(t *testing.T) {
 	path := writeTestFile(t, t.TempDir(), "key.p12", []byte("p12"))
 	pathWithWhitespace := " \t" + path + "\n"
-	native := &fakeNative{
+	native := &fakeSDK{
 		loadKeyStoreFunc: func(storage ckalkan.Store, password, container, alias string) error {
 			if container != pathWithWhitespace {
 				t.Fatalf("container = %q, want preserved path %q", container, pathWithWhitespace)
@@ -42,7 +43,7 @@ func TestLoadKeyStorePreservesPath(t *testing.T) {
 			return nil
 		},
 	}
-	client := &Client{library: native}
+	client := &Client{session: newNativeBackend(native)}
 
 	err := client.LoadKeyStore(context.Background(), KeyStore{
 		Type: PKCS12,
@@ -54,13 +55,13 @@ func TestLoadKeyStorePreservesPath(t *testing.T) {
 }
 
 func TestLoadKeyStoreRejectsNUL(t *testing.T) {
-	native := &fakeNative{
+	native := &fakeSDK{
 		loadKeyStoreFunc: func(storage ckalkan.Store, password, container, alias string) error {
 			t.Error("LoadKeyStore called native with embedded NUL")
 			return nil
 		},
 	}
-	client := &Client{library: native}
+	client := &Client{session: newNativeBackend(native)}
 
 	err := client.LoadKeyStore(context.Background(), KeyStore{
 		Type:     PKCS12,
@@ -74,7 +75,7 @@ func TestLoadKeyStoreRejectsNUL(t *testing.T) {
 
 func TestLoadKeyStorePassesPKCS12ToNative(t *testing.T) {
 	path := writeTestFile(t, t.TempDir(), "key.p12", []byte("p12"))
-	native := &fakeNative{
+	native := &fakeSDK{
 		loadKeyStoreFunc: func(storage ckalkan.Store, password, container, alias string) error {
 			if storage != ckalkan.StorePKCS12 {
 				t.Fatalf("storage = %#x, want StorePKCS12", storage)
@@ -91,7 +92,7 @@ func TestLoadKeyStorePassesPKCS12ToNative(t *testing.T) {
 			return nil
 		},
 	}
-	client := &Client{library: native}
+	client := &Client{session: newNativeBackend(native)}
 
 	err := client.LoadKeyStore(context.Background(), KeyStore{
 		Type:     PKCS12,
@@ -106,7 +107,7 @@ func TestLoadKeyStorePassesPKCS12ToNative(t *testing.T) {
 
 func TestLoadKeyStoreAcceptsCyrillicInput(t *testing.T) {
 	path := writeTestFile(t, t.TempDir(), "ключ.p12", []byte("p12"))
-	native := &fakeNative{
+	native := &fakeSDK{
 		loadKeyStoreFunc: func(storage ckalkan.Store, password, container, alias string) error {
 			if container != path {
 				t.Fatalf("container = %q", container)
@@ -120,7 +121,7 @@ func TestLoadKeyStoreAcceptsCyrillicInput(t *testing.T) {
 			return nil
 		},
 	}
-	client := &Client{library: native}
+	client := &Client{session: newNativeBackend(native)}
 
 	err := client.LoadKeyStore(context.Background(), KeyStore{
 		Type:     PKCS12,
@@ -137,7 +138,7 @@ func TestLoadTrustedCertificateMapsSources(t *testing.T) {
 	certPath := writeTestFile(t, t.TempDir(), "ca.pem", []byte("cert"))
 	bufferLoaded := false
 	fileLoaded := false
-	native := &fakeNative{
+	native := &fakeSDK{
 		loadCertBufferFunc: func(cert []byte, format ckalkan.CertFormat) error {
 			bufferLoaded = true
 			if string(cert) != "cert-pem" {
@@ -159,7 +160,7 @@ func TestLoadTrustedCertificateMapsSources(t *testing.T) {
 			return nil
 		},
 	}
-	client := &Client{library: native}
+	client := &Client{session: newNativeBackend(native)}
 
 	if err := client.LoadTrustedCertificate(context.Background(), TrustedCertificate{
 		Data:   []byte("cert-pem"),
@@ -185,7 +186,7 @@ func TestLoadTrustedCertificateUsesCallerData(t *testing.T) {
 	releaseNative := make(chan struct{})
 	certSeen := make(chan []byte, 1)
 
-	native := &fakeNative{
+	native := &fakeSDK{
 		loadCertBufferFunc: func(cert []byte, format ckalkan.CertFormat) error {
 			close(enteredNative)
 			<-releaseNative
@@ -193,7 +194,7 @@ func TestLoadTrustedCertificateUsesCallerData(t *testing.T) {
 			return nil
 		},
 	}
-	client := &Client{library: native}
+	client := &Client{session: newNativeBackend(native)}
 
 	done := make(chan error, 1)
 	go func() {
@@ -221,7 +222,7 @@ func TestOpenWithTrustedCertificateUsesCallerData(t *testing.T) {
 	initEntered := make(chan struct{})
 	releaseInit := make(chan struct{})
 	certSeen := make(chan []byte, 1)
-	native := &fakeNative{
+	native := &fakeSDK{
 		initFunc: func() error {
 			close(initEntered)
 			<-releaseInit
@@ -235,15 +236,15 @@ func TestOpenWithTrustedCertificateUsesCallerData(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		client, err := openWithLibraryFactory(context.Background(), []Option{
+		client, err := openWithBackendFactory(context.Background(), []Option{
 			WithLibraryPath(testLibraryPath()),
 			WithTrustedCertificate(TrustedCertificate{
 				Data:   data,
 				Type:   CertificateCA,
 				Format: CertificatePEM,
 			}),
-		}, func(config) (closer, error) {
-			return native, nil
+		}, func(config) (backend, error) {
+			return newNativeBackend(native), nil
 		})
 		if client != nil {
 			_ = client.Close()
@@ -274,7 +275,7 @@ func TestOpenRetainsOwnedTrustedCertificatesUntilClose(t *testing.T) {
 	data := []byte("trusted certificate setup data")
 	wantData := string(data)
 	loads := 0
-	native := &fakeNative{
+	native := &fakeSDK{
 		loadKeyStoreFunc: func(ckalkan.Store, string, string, string) error { return nil },
 		loadCertBufferFunc: func(cert []byte, format ckalkan.CertFormat) error {
 			loads++
@@ -286,15 +287,15 @@ func TestOpenRetainsOwnedTrustedCertificatesUntilClose(t *testing.T) {
 		},
 	}
 
-	client, err := openWithLibraryFactory(context.Background(), []Option{
+	client, err := openWithBackendFactory(context.Background(), []Option{
 		WithLibraryPath(testLibraryPath()),
 		WithTrustedCertificate(TrustedCertificate{
 			Data:   data,
 			Type:   CertificateCA,
 			Format: CertificatePEM,
 		}),
-	}, func(config) (closer, error) {
-		return native, nil
+	}, func(config) (backend, error) {
+		return newNativeBackend(native), nil
 	})
 	if err != nil {
 		t.Fatalf("Open returned error: %v", err)
@@ -305,6 +306,7 @@ func TestOpenRetainsOwnedTrustedCertificatesUntilClose(t *testing.T) {
 		}
 	}()
 
+	backend := testNativeBackend(t, client)
 	if loads != 1 {
 		t.Fatalf("Open loaded the trusted certificate %d times, want 1", loads)
 	}
@@ -318,13 +320,13 @@ func TestOpenRetainsOwnedTrustedCertificatesUntilClose(t *testing.T) {
 	if err := client.Close(); err != nil {
 		t.Fatalf("Close returned error: %v", err)
 	}
-	if client.trusted != nil {
+	if backend.trusted != nil {
 		t.Fatal("Close retained trusted certificate buffers")
 	}
 }
 
 func TestLoadTrustedCertificateRejectsMultipleSources(t *testing.T) {
-	native := &fakeNative{
+	native := &fakeSDK{
 		loadCertBufferFunc: func(cert []byte, format ckalkan.CertFormat) error {
 			t.Error("LoadTrustedCertificate called native buffer loader with both Path and Data")
 			return nil
@@ -334,7 +336,7 @@ func TestLoadTrustedCertificateRejectsMultipleSources(t *testing.T) {
 			return nil
 		},
 	}
-	client := &Client{library: native}
+	client := &Client{session: newNativeBackend(native)}
 
 	err := client.LoadTrustedCertificate(context.Background(), TrustedCertificate{
 		Data:   []byte("cert"),
@@ -351,7 +353,7 @@ func TestLoadTrustedCertificatePath(t *testing.T) {
 	t.Run("preserve path whitespace", func(t *testing.T) {
 		certPath := writeTestFile(t, t.TempDir(), "ca.pem", []byte("cert"))
 		certPathWithWhitespace := " \n" + certPath + "\t"
-		native := &fakeNative{
+		native := &fakeSDK{
 			loadCertFileFunc: func(path string, certType ckalkan.CertType) error {
 				if path != certPathWithWhitespace {
 					t.Fatalf("path = %q, want preserved path %q", path, certPathWithWhitespace)
@@ -359,7 +361,7 @@ func TestLoadTrustedCertificatePath(t *testing.T) {
 				return nil
 			},
 		}
-		client := &Client{library: native}
+		client := &Client{session: newNativeBackend(native)}
 
 		err := client.LoadTrustedCertificate(context.Background(), TrustedCertificate{
 			Path: certPathWithWhitespace,
@@ -371,13 +373,13 @@ func TestLoadTrustedCertificatePath(t *testing.T) {
 	})
 
 	t.Run("reject NUL", func(t *testing.T) {
-		native := &fakeNative{
+		native := &fakeSDK{
 			loadCertFileFunc: func(path string, certType ckalkan.CertType) error {
 				t.Error("LoadTrustedCertificate called native with embedded NUL")
 				return nil
 			},
 		}
-		client := &Client{library: native}
+		client := &Client{session: newNativeBackend(native)}
 
 		err := client.LoadTrustedCertificate(context.Background(), TrustedCertificate{
 			Path: "/tmp/ca\x00.pem",
@@ -426,7 +428,7 @@ func TestLoadTrustedCertificateDoesNotStatPath(t *testing.T) {
 func assertLoadKeyStoreReceivesPath(t *testing.T, path string) {
 	t.Helper()
 
-	native := &fakeNative{
+	native := &fakeSDK{
 		loadKeyStoreFunc: func(storage ckalkan.Store, password, container, alias string) error {
 			if container != path {
 				t.Fatalf("container = %q, want %q", container, path)
@@ -434,7 +436,7 @@ func assertLoadKeyStoreReceivesPath(t *testing.T, path string) {
 			return nil
 		},
 	}
-	client := &Client{library: native}
+	client := &Client{session: newNativeBackend(native)}
 
 	err := client.LoadKeyStore(context.Background(), KeyStore{
 		Type: PKCS12,
@@ -448,7 +450,7 @@ func assertLoadKeyStoreReceivesPath(t *testing.T, path string) {
 func assertLoadTrustedCertificateReceivesPath(t *testing.T, path string) {
 	t.Helper()
 
-	native := &fakeNative{
+	native := &fakeSDK{
 		loadCertFileFunc: func(got string, certType ckalkan.CertType) error {
 			if got != path {
 				t.Fatalf("path = %q, want %q", got, path)
@@ -456,7 +458,7 @@ func assertLoadTrustedCertificateReceivesPath(t *testing.T, path string) {
 			return nil
 		},
 	}
-	client := &Client{library: native}
+	client := &Client{session: newNativeBackend(native)}
 
 	err := client.LoadTrustedCertificate(context.Background(), TrustedCertificate{
 		Path: path,
@@ -499,7 +501,7 @@ func TestProxyNativeFlags(t *testing.T) {
 }
 
 func TestSetProxyValidatesAndCallsNative(t *testing.T) {
-	native := &fakeNative{
+	native := &fakeSDK{
 		setProxyFunc: func(req ckalkan.ProxyRequest) error {
 			wantFlags := ckalkan.ProxyOn | ckalkan.ProxyAuth
 			if req.Flags != wantFlags {
@@ -515,7 +517,7 @@ func TestSetProxyValidatesAndCallsNative(t *testing.T) {
 			return nil
 		},
 	}
-	client := &Client{library: native}
+	client := &Client{session: newNativeBackend(native)}
 
 	err := client.SetProxy(context.Background(), Proxy{
 		Enabled:  true,
@@ -530,13 +532,22 @@ func TestSetProxyValidatesAndCallsNative(t *testing.T) {
 }
 
 func TestSetProxyRejectsInvalidProxyBeforeNativeCall(t *testing.T) {
-	native := &fakeNative{
+	native := &fakeSDK{
 		setProxyFunc: func(ckalkan.ProxyRequest) error {
 			t.Error("SetProxy called native for invalid proxy")
 			return nil
 		},
 	}
-	client := &Client{library: native}
+	client := &Client{session: newNativeBackend(native)}
+
+	previous := Proxy{Enabled: true, Address: "proxy.example", Port: "3128"}
+	client.config.proxy = previous
+	for _, host := range []string{"localhost:8080", "[::1", "[[localhost]]", "[127.0.0.1]", "::1]", "[::1]:8080"} {
+		err := client.SetProxy(t.Context(), Proxy{Enabled: true, Address: host, Port: "8080"})
+		if !errors.Is(err, ErrInvalidInput) || client.config.proxy != previous {
+			t.Fatalf("invalid update %q: %v", host, err)
+		}
+	}
 
 	err := client.SetProxy(context.Background(), Proxy{Enabled: true, Port: "3128"})
 	if err == nil || !strings.Contains(err.Error(), "proxy address is empty") {
@@ -730,7 +741,7 @@ func TestGetCertFromXMLUTF16InputLimit(t *testing.T) {
 	want := encodeTestXMLUTF16([]byte(`<?xml version="1.0" encoding="UTF-16"?><root><Signature xmlns="`+xmlnsDSig+`" /></root>`), binary.LittleEndian, true)
 	certificate := testCertificateDER(t, "UTF-16 certificate")
 	calls := 0
-	client := &Client{config: runtimeConfig{maxInputSize: int64(len(input) - 1)}, library: &fakeNative{getCertFromXMLFunc: func(document []byte, signID int) ([]byte, error) {
+	client := &Client{config: runtimeConfig{maxInputSize: int64(len(input) - 1)}, session: newNativeBackend(&fakeSDK{getCertFromXMLFunc: func(document []byte, signID int) ([]byte, error) {
 		calls++
 		if !bytes.Equal(document, want) {
 			t.Fatal("native extraction did not receive the preserved UTF-16 document")
@@ -739,7 +750,7 @@ func TestGetCertFromXMLUTF16InputLimit(t *testing.T) {
 			return certificate, nil
 		}
 		return nil, &ckalkan.KalkanError{Code: ckalkan.ErrorIDAttrNotFound}
-	}}}
+	}})}
 	if _, err := client.GetCertFromXML(t.Context(), Bytes(input)); err == nil || calls != 0 {
 		t.Fatalf("oversized UTF-16 XML: error=%v native calls=%d", err, calls)
 	}
@@ -763,4 +774,16 @@ func encodeTestXMLUTF16(document []byte, order binary.ByteOrder, bom bool) []byt
 		output = append(output, encoded[:]...)
 	}
 	return output
+}
+
+func TestProxyCanonicalHTTPAddress(t *testing.T) {
+	for _, host := range []string{"::1", "[::1]", " [::1] "} {
+		for _, port := range []string{"80", "+80", "00080", " +00080 "} {
+			p := Proxy{Enabled: true, Address: host, Port: port}
+			endpoint, err := p.httpURL()
+			if err != nil || endpoint.Host != "[::1]:80" {
+				t.Fatalf("host %q port %q: %v %v", host, port, endpoint, err)
+			}
+		}
+	}
 }

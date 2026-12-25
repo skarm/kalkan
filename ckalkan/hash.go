@@ -16,15 +16,14 @@ func (c *Client) HashData(algorithm HashAlgorithm, flags Flag, data []byte) ([]b
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[hashContext](c, "HashData")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return nil, err
 	}
 
 	initial := initialHashOutputCapacity(algorithm, flags)
 
 	return c.callBufferWithCapacityLocked("HashData", c.config.outputInitialCapacity(initial), func(capacity int) (kalkancrypt.BufferResult, error) {
-		return ctx.HashData(kalkancrypt.HashDataCall{
+		return c.ctx.HashData(kalkancrypt.HashDataCall{
 			Algorithm: string(algorithm),
 			Flags:     nativeFlags,
 			Data:      data,

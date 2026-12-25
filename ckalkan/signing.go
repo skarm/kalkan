@@ -15,13 +15,12 @@ func (c *Client) SignHash(alias string, flags Flag, hash []byte) ([]byte, error)
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[hashContext](c, "SignHash")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return nil, err
 	}
 
 	return c.callBufferWithCapacityLocked("SignHash", c.config.outputInitialCapacity(initialSignatureBuffer), func(capacity int) (kalkancrypt.BufferResult, error) {
-		return ctx.SignHash(kalkancrypt.SignHashCall{
+		return c.ctx.SignHash(kalkancrypt.SignHashCall{
 			Alias:    alias,
 			Flags:    nativeFlags,
 			Hash:     hash,
@@ -42,8 +41,7 @@ func (c *Client) SignData(req SignDataRequest) ([]byte, error) {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[cmsContext](c, "SignData")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return nil, err
 	}
 
@@ -55,7 +53,7 @@ func (c *Client) SignData(req SignDataRequest) ([]byte, error) {
 	initial := c.config.estimatedOutputInitialCapacity(req.OutputCapacity, estimated, initialSignatureBuffer)
 
 	return c.callBufferWithCapacityLocked("SignData", initial, func(capacity int) (kalkancrypt.BufferResult, error) {
-		result, err := ctx.SignData(kalkancrypt.SignDataCall{
+		result, err := c.ctx.SignData(kalkancrypt.SignDataCall{
 			Alias:     req.Alias,
 			Flags:     nativeFlags,
 			Data:      req.Data,
@@ -66,7 +64,7 @@ func (c *Client) SignData(req SignDataRequest) ([]byte, error) {
 		// KC_GetLastError can contain the only failure report.
 		// Reject untouched or incomplete output buffers.
 		if err == nil && result.Code == uint64(ErrorOK) {
-			result.Code = uint64(platformCMSLastError(ctx))
+			result.Code = uint64(platformCMSLastError(c.ctx))
 		}
 
 		return result, err

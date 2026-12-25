@@ -151,6 +151,10 @@ func FuzzCertificateValidationInput(f *testing.F) {
 		if len(result) == 0 {
 			t.Fatal("certificate preprocessing accepted empty output")
 		}
+		if validateCertificatePEMInputSize(len(result), maxSize) != nil {
+			return
+		}
+		result = encodeCertificatePEM(result)
 		block, rest := pem.Decode(result)
 		if block == nil || block.Type != "CERTIFICATE" || len(block.Bytes) == 0 || len(rest) != 0 {
 			t.Fatal("certificate preprocessing did not return one nonempty PEM certificate")

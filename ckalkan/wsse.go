@@ -16,15 +16,14 @@ func (c *Client) SignWSSE(req SignWSSERequest) ([]byte, error) {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[xmlContext](c, "SignWSSE")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return nil, err
 	}
 
 	initial := c.config.signedXMLOutputInitialCapacity(req.OutputCapacity, req.XML)
 
 	out, err := c.callBufferWithCapacityLocked("SignWSSE", initial, func(capacity int) (kalkancrypt.BufferResult, error) {
-		return ctx.SignWSSE(kalkancrypt.SignWSSECall{
+		return c.ctx.SignWSSE(kalkancrypt.SignWSSECall{
 			Alias:      req.Alias,
 			Flags:      flags,
 			XML:        req.XML,

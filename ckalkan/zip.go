@@ -16,8 +16,7 @@ func (c *Client) ZipConVerify(zipFile string, flags Flag) (string, error) {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[zipContext](c, "ZipConVerify")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return "", err
 	}
 
@@ -27,7 +26,7 @@ func (c *Client) ZipConVerify(zipFile string, flags Flag) (string, error) {
 	}
 
 	out, err := c.callBufferWithCapacityLocked("ZipConVerify", c.config.outputInitialCapacity(initialZIPVerifyBuffer), func(capacity int) (kalkancrypt.BufferResult, error) {
-		return ctx.ZipConVerify(zipFile, nativeFlags, capacity)
+		return c.ctx.ZipConVerify(zipFile, nativeFlags, capacity)
 	})
 	if err != nil {
 		return "", err
@@ -52,14 +51,13 @@ func (c *Client) ZipConSign(req ZipConSignRequest) error {
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[zipContext](c, "ZipConSign")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return err
 	}
 
 	c.clearErrorLocked()
 
-	return c.wrapCodeLocked(ErrorCode(ctx.ZipConSign(kalkancrypt.ZipConSignCall{
+	return c.wrapCodeLocked(ErrorCode(c.ctx.ZipConSign(kalkancrypt.ZipConSignCall{
 		Alias:    req.Alias,
 		FilePath: req.FilePath,
 		Name:     req.Name,
@@ -83,13 +81,12 @@ func (c *Client) GetCertFromZipFile(zipFile string, flags Flag, signID int) ([]b
 	process.mu.Lock()
 	defer process.mu.Unlock()
 
-	ctx, err := contextAsLocked[zipContext](c, "GetCertFromZipFile")
-	if err != nil {
+	if err := c.ensureOpenLocked(); err != nil {
 		return nil, err
 	}
 
 	return c.callBufferWithCapacityLocked("GetCertFromZipFile", c.config.outputInitialCapacity(initialCertOutputBuffer), func(capacity int) (kalkancrypt.BufferResult, error) {
-		return ctx.GetCertFromZipFile(kalkancrypt.GetCertFromZipFileCall{
+		return c.ctx.GetCertFromZipFile(kalkancrypt.GetCertFromZipFileCall{
 			ZipFile:  zipFile,
 			Flags:    nativeFlags,
 			SignID:   signID,
