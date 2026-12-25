@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -300,12 +301,18 @@ func TestDirectoryInputsPreserveSymlinkParents(t *testing.T) {
 		}
 	}
 	source := link + "/../input"
+	// Windows resolves ".." before following the link. Let the OS resolve
+	// the original path without filepath.Join cleaning it first.
+	want, err := os.ReadFile(source + "/list.crl")
+	if err != nil {
+		t.Fatal(err)
+	}
 	entries, err := op.zipSigningInputs(source)
-	if err != nil || string(entries.files["list.crl"]) != "0\x03\x02\x01\x01" {
+	if err != nil || !bytes.Equal(entries.files["list.crl"], want) {
 		t.Fatalf("ZIP inputs %v, %v", entries, err)
 	}
 	bundle, err := op.localCRLs(source)
-	if err != nil || !bytes.Contains(bundle, []byte("MAMCAQE=")) {
+	if err != nil || !bytes.Contains(bundle, []byte(base64.StdEncoding.EncodeToString(want))) {
 		t.Fatalf("CRL bundle %q, %v", bundle, err)
 	}
 }
